@@ -57,6 +57,9 @@ class MoshiStage0:
         # buckets < tp are allowed: rank 0 then decodes all rows (no gather)
         self.buckets = [b for b in bk if b <= B and (b % self.tp == 0 or b < self.tp)] or [B]
         self.decode_here = os.environ.get("MOSHI_S0_DECODE", "0") == "1"
+        # MOSHI_DEFER_DEC=1 (with MOSHI_S0_DECODE): the Mimi decode of step t runs on the device while the host runs the
+        # engine-core cycle, and its PCM is returned by step t+1 (audio one 80 ms frame later; text unchanged)
+        self.defer_dec = self.decode_here and os.environ.get("MOSHI_DEFER_DEC", "0") == "1"
         # MOSHI_ENC_ALL=1: every TP rank encodes all B rows (identical results, no host all-gather of codes, which
         # costs 10-17 ms per step through gloo while the encoder graph itself is ~2 ms)
         self.enc_all = self.tp > 1 and os.environ.get("MOSHI_ENC_ALL", "1") == "1"
@@ -510,6 +513,33 @@ class MoshiStage0:
         return raw, out, ready, (0.0, t1 - t0)
 
     @torch.inference_mode()
+    def finish_deferred_decode(self):
+        """MOSHI_DEFER_DEC: complete the decoder launched by the previous step -> [B, 1920] PCM on rank 0 (zeros
+        elsewhere), or None if nothing was pending."""
+        pend = self.__dict__.pop("_dec_pending", None)
+        if pend is None:
+            return None
+        h, nsel, Bb = pend
+        pcm = h.cpu() if h is not None else torch.zeros(nsel, FRAME)
+        tp, r = self.tp, self.rank
+        if tp > 1:
+            import torch.distributed as dist
+            if r == 0:
+                parts = [torch.empty_like(pcm) for _ in range(tp)]
+                dist.gather(pcm, parts, dst=0)
+                full = torch.zeros(self.B, FRAME)
+                for q in range(tp):
+                    rows = torch.arange(q, Bb, tp) if self.interleave else torch.arange(q * self.Bl, (q + 1) * self.Bl)
+                    full[rows] = parts[q]
+                return full
+            dist.gather(pcm, None, dst=0)
+            return torch.zeros(self.B, FRAME)
+        if Bb < self.B:
+            full = torch.zeros(self.B, FRAME)
+            full[:pcm.shape[0]] = pcm
+            return full
+        return pcm
+
     def _decode_rows(self, out, ready, Bb=None):
         """Mimi-decode this rank's rows of the de-delayed frame; gather [B,1920] PCM to rank 0 (gloo).
         Rows are interleaved across ranks (rank r: rows r, r+tp, ...) so every rank has Bb/tp rows in any bucket."""
@@ -547,6 +577,15 @@ class MoshiStage0:
                 full[rows] = pcm_all[q * nb:(q + 1) * nb]
             return full
         _pt0 = time.perf_counter()
+        if self.defer_dec:
+            # MOSHI_DEFER_DEC=1: launch the decoder graph now (device-async) and finish it (d2h + gloo gather to rank 0)
+            # at the start of the NEXT step, so the device decodes while the host runs the engine-core cycle
+            if bool(ready[sel].any()):
+                h = self.mimi_dec.decode(out[sel, 1:].clamp(min=0), reset=dreset[sel], active=ready[sel])
+            else:
+                h = None
+            self._dec_pending = (h, sel.numel(), Bb)
+            return None
         if bool(ready[sel].any()):
             pcm = self.mimi_dec.decode(out[sel, 1:].clamp(min=0), reset=dreset[sel], active=ready[sel]).cpu()
         else:

@@ -47,6 +47,8 @@ orchestrator process each pinned to their own physical core (Neuron workers on t
 | same | 84 | 2 of 5 (the edge) | 55-72 / 518-988 ms on the clean runs |
 | + `MOSHI_DEP_FUSED=1`, max batch 92 | **92** | **yes (2 of 2)** | **60-102 / 421-1417 ms** |
 | same | 88 | yes (2 of 2 on a max-batch-88 server; clean on the 92 server) | 57-73 / 136-339 ms |
+| + `MOSHI_DEFER_DEC=1`, max batch 96 | 96 | yes (2 of 2) | 132-144 / 289-429 ms **(audio +80 ms, see below)** |
+| + `MOSHI_DEFER_DEC=1`, max batch 100 | **100** | **yes (2 of 2)** | **142-163 / 379-1343 ms (audio +80 ms, see below)** |
 | same, BF16 KV cache instead of FP8 | 64 | yes (2 of 2) | 53-90 / 446-487 ms |
 | BF16 KV cache + `MOSHI_DEP_FUSED=1` | **68** | yes (2 of 2) | 47-65 / 125-356 ms |
 
@@ -54,6 +56,14 @@ orchestrator process each pinned to their own physical core (Neuron workers on t
 12 slots. At the 1536-slot window the attention kernel then keeps whole 12-position blocks; it no longer splits
 32-slot blocks into 4-position pieces, so each KV read is 3x larger. Together they take about 7 ms off the model step at
 full load.
+
+> **Trade-off for the 96- and 100-session rows: one extra frame (80 ms) of audio latency.** `MOSHI_DEFER_DEC=1`
+> decodes each frame's audio on the device while the host prepares the next step, and sends it with the next step.
+> - Per-frame response latency p50 rises from ~60-100 ms to ~130-160 ms.
+> - Text timing is unchanged, and speech quality is unchanged (Whisper WER median 0.105 at 96 sessions).
+> - If the extra 80 ms matters for your use case, leave it off: **92 sessions** is the maximum without it.
+> - Measured on the upcoming vLLM-Omni stack. The flag is in this branch for the released stack too, but it has not
+>   been benchmarked there.
 
 `MOSHI_DEP_FUSED=1` runs the whole depth transformer of a frame in one NKI launch: all 8 codebook steps, each
 step's output head, exact top-k sampling (k = 250, the 8-wide hardware top-k primitives) and the next code's
@@ -186,6 +196,11 @@ What the main switches do:
   torch chain (~3.5 ms off the step at 72 sessions, accuracy unchanged).
 - `MOSHI_DEP_FUSED=1` (with `MOSHI_DEP_NKI_MINB=1`): the whole depth transformer, its heads, top-k sampling and code
   embeddings in one NKI launch per frame. It needs the default multinomial sampler (`MOSHI_SAMPLER=multinomial`).
+- `MOSHI_DEFER_DEC=1` (with `MOSHI_S0_DECODE=1`): the Mimi decode of step t is launched on the device and collected at
+  the start of step t+1. The device then decodes during the ~12 ms per step it spent idle while the host ran the
+  engine-core cycle.
+  - **Trade-off: every audio frame reaches the client one step (80 ms) later.** Text timing is unchanged.
+  - A session the scheduler skips for a step keeps its decoded frame until its next step.
 - `MOSHI_KV_BLOCK=12` (with `MOSHI_CTX_BUCKETS=768`): the KV cache uses 12-slot blocks.
   - The attention kernel splits blocks until there are 128 per row. At the 1536-slot window, 32-slot blocks become
     4-position pieces, while 12-slot blocks stay whole. Each KV read is then 3x larger, and a BF16 KV cache keeps the

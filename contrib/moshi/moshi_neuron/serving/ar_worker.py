@@ -263,10 +263,34 @@ class MoshiStage0Runner(OmniConnectorModelRunnerMixin):
         _tx1 = time.perf_counter()
         if os.environ.get("MOSHI_STEP_STATS", "0") == "1":
             self._gap["pre"] += _tx1 - _tx0
+        defer = getattr(self.s0, "defer_dec", False)
+        if defer:
+            # MOSHI_DEFER_DEC: the PCM of the previous step's frame (decoded on the device during the host cycle). A row
+            # not scheduled in this step keeps its frame until its next step; a re-assigned row drops the old frames.
+            prev_pcm = self.s0.finish_deferred_decode()
+            prev = self.__dict__.get("_prev_dec")
+            self._prev_dec = None
+            store = self.__dict__.setdefault("_dec_store", {})
+            if prev and prev_pcm is not None:
+                for b, (rdy, txt, sess) in prev.items():
+                    if rdy:
+                        store.setdefault(b, []).append((sess, prev_pcm[b].clone(), txt))
         if rows:
             raw, out, ready, (te, tl) = self.s0.step(pcm, active)
             dec_pcm = getattr(self.s0, "last_pcm", None) if self.s0.decode_here else None
+            if defer:
+                self._prev_dec = {b: (bool(ready[b]), int(out[b, 0]) if bool(ready[b]) else -1,
+                                      self.session_of.get(rid, rid)) for rid, b in rows.items()}
             for rid, b in rows.items():
+                if defer:
+                    mine = self.session_of.get(rid, rid)
+                    q = [e for e in store.pop(b, []) if e[0] == mine]
+                    if q:
+                        # one or (after a skipped step) more frames; the text token of the last one rides along
+                        emitted[rid] = (int(raw[b, 0]), ("pcm", torch.cat([e[1] for e in q]), q[-1][2]))
+                    else:
+                        emitted[rid] = (int(raw[b, 0]), ("pcm", None, -1))
+                    continue
                 if dec_pcm is not None:
                     # stage 0 decoded the frame: emit (text of the de-delayed frame, its PCM) when ready
                     emitted[rid] = (int(raw[b, 0]), ("pcm", dec_pcm[b].clone() if bool(ready[b]) else None,
