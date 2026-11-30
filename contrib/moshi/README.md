@@ -62,8 +62,10 @@ full load.
 > - Per-frame response latency p50 rises from ~60-100 ms to ~130-160 ms.
 > - Text timing is unchanged, and speech quality is unchanged (Whisper WER median 0.105 at 96 sessions).
 > - If the extra 80 ms matters for your use case, leave it off: **92 sessions** is the maximum without it.
-> - Measured on the upcoming vLLM-Omni stack. The flag is in this branch for the released stack too, but it has not
->   been benchmarked there.
+> - Measured on the upcoming vLLM-Omni stack. On the released SDK 2.33 stack (vLLM-Omni 0.29 venv) the flags work but
+>   do not raise the count, because the host API process is the limit there (re-measured 2026-11-30):
+>   - 40 sessions pass with and without `MOSHI_DEFER_DEC` (p99 501 ms without / 215 ms with);
+>   - 48 sessions fail either way.
 
 `MOSHI_DEP_FUSED=1` runs the whole depth transformer of a frame in one NKI launch: all 8 codebook steps, each
 step's output head, exact top-k sampling (k = 250, the 8-wide hardware top-k primitives) and the next code's
