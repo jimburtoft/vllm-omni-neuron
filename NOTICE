@@ -19,3 +19,11 @@ This product includes example data from LingBot-World
 (https://github.com/Robbyant/lingbot-world, examples/00), licensed under the Apache License,
 Version 2.0, unmodified:
   test/neuron/lingbot_world/assets/example_00/
+
+This product includes software derived from Omni-Reason
+(https://github.com/hokindeng/omni-reason, release v1.0.0), licensed under the Apache License,
+Version 2.0 (original contributions; inherited LTX-2 components keep the LTX-2 Community License).
+The Omni-Reason-1 DiT (``vllm_omni_neuron/diffusion/models/omni_reason/omni_reason_transformer.py``)
+re-implements the architecture of ``model/omni_reason/_vendor/reason/model/`` on vLLM-Omni layers.
+The pipeline imports the Omni-Reason package (packer, scheduler, VAE, text connectors) at runtime;
+it does not vendor it.

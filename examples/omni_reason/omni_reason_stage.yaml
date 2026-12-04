@@ -1,0 +1,14 @@
+# Omni-Reason-1 video-to-video: one diffusion stage, TP4 on one Trainium2 chip (4 NeuronCores at LNC=2).
+# Gemma-3 text encoding and the video VAE run on the host of rank 0 (the reference placement);
+# the DiT runs TP4 on the NeuronCores with the masked attention_cte self-attention.
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    runtime:
+      devices: "0-3"
+    engine_args:
+      model_class_name: OmniReasonPipeline
+      dtype: bfloat16
+      parallel_config:
+        tensor_parallel_size: 4
+        cfg_parallel_size: 1

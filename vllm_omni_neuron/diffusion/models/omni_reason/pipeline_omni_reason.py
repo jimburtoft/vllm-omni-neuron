@@ -1,0 +1,566 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Omni-Reason-1 video-to-video pipeline on Neuron (vLLM-Omni diffusion stage).
+
+Request (``Omni.generate`` or ``/v1/videos``)::
+
+    prompt                                   the task instruction
+    multi_modal_data["video"]                source video(s): a path / frame list, or a list of them
+    multi_modal_data["image"]                optional reference image(s)
+    multi_modal_data["reference_video"]      optional reference video(s)  (Omni-Reason extension)
+    sampling: height/width (bucket), num_frames (8n+1), num_inference_steps, guidance_scale, seed
+    extra_args: source_frames / reference_frames / source_start / reference_start (Omni-Reason windows)
+
+Stages:
+  * text: Gemma-3 (48 layers) + the frozen LTX connector on the host (the reference placement);
+  * VAE encode of sources / references and decode of the answer on the host (bf16);
+  * packing: the reference packer (``omni_reason._vendor.reason.data.packing.build_example``),
+    shipped length buckets 1008 / 2704 / 3696 -- padding is attended, so the bucket is part of
+    the trained computation and must not change;
+  * DiT: TP over the stage's ranks (``OmniReasonTransformer3DModel``), compiled per shape with
+    the Neuron backend; masked self-attention through ``attention_cte`` key bounds;
+  * sampling: the reference flow-match schedule, CFG in velocity space, fp32 Euler state,
+    condition tokens restored every step, noise drawn on the host from the request seed.
+
+The Omni-Reason reference package (https://github.com/hokindeng/omni-reason, ``model/``) must be
+importable as ``omni_reason`` (``pip install -e <repo>/model`` or ``PYTHONPATH``); this module reuses
+its packer, scheduler, VAE, connectors and media loader unchanged.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import time
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+from torch import nn
+from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.distributed.utils import get_local_device
+
+from vllm_omni_neuron.diffusion.device import await_device_tensor
+
+from .omni_reason_attention import Q_TILE, install_omni_reason_attention, kernel_bounds, row_bounds_from_mask
+from .omni_reason_transformer import OmniReasonTransformer3DModel, rope_tables
+
+logger = logging.getLogger(__name__)
+
+PIPELINE_REGISTRY = [
+    {
+        "model_arch": "OmniReasonPipeline",
+        "class_name": "NeuronOmniReasonPipeline",
+        "post_process_func_name": "get_omni_reason_post_process_func",
+    },
+]
+
+DEFAULT_HEIGHT, DEFAULT_WIDTH, DEFAULT_FRAMES = 256, 448, 25
+DEFAULT_STEPS, DEFAULT_CFG, DEFAULT_SEED = 50, 1.5, 42
+FPS = 24.0
+
+TRANSFORMER_COMPILER_ARGS = [
+    "--model-type=transformer",
+    "--auto-cast=none",
+    "-O1",
+    "--hbm-scratchpad-page-size=2048",
+]
+
+
+def get_omni_reason_post_process_func(od_config):
+    def post_process(output, output_type: str = "np"):
+        # (B, 3, F, H, W) in [-1, 1] -> (B, F, H, W, 3) float in [0, 1] (the video serving contract)
+        if output is None or isinstance(output, dict):
+            return output
+        video = ((output.float().clamp(-1, 1) + 1) / 2).permute(0, 2, 3, 4, 1).contiguous()
+        return video.numpy() if output_type == "np" else video
+    return post_process
+
+
+def _as_list(x):
+    """A single input or a list of inputs -> list. A frame list (PIL images) is one video."""
+    if x is None:
+        return []
+    if isinstance(x, (list, tuple)):
+        if x and hasattr(x[0], "convert"):          # list of PIL frames = one video
+            return [list(x)]
+        return list(x)
+    return [x]
+
+
+class NeuronOmniReasonPipeline(nn.Module):
+    """Omni-Reason-1 on Neuron: host text/VAE, TP DiT, reference sampler."""
+
+    weights_sources: list = []   # load_weights reads the component checkpoint itself
+    dummy_run_num_frames = 0
+
+    def __init__(self, *, od_config, prefix: str = ""):
+        super().__init__()
+        import json
+
+        from omni_reason.components import OmniReasonScheduler  # noqa: F401  (import check)
+
+        self.od_config = od_config
+        self.device = get_local_device()
+        self.dtype = getattr(od_config, "dtype", torch.bfloat16)
+        self.model_path = od_config.model
+        mc = dict(od_config.model_config or {})
+        self.random_weights = bool(mc.pop("random_weights", False))
+        self.text_mode = mc.pop("text_encoder", "host")       # host | synthetic (tests, no Gemma)
+        self.vae_mode = mc.pop("vae", "host")                 # host | none (latent output, tests)
+        cfg = OmniReasonTransformer3DModel.load_config(os.path.join(self.model_path, "transformer"))
+        cfg.update({k: v for k, v in mc.items() if k in ("layers",)})
+        self.transformer = OmniReasonTransformer3DModel(**cfg)
+        index = Path(self.model_path) / "model_index.json"
+        self.index = json.loads(index.read_text()) if index.is_file() else {}
+        self.is_output_rank = (not dist.is_initialized()) or dist.get_rank() == 0
+        self._encoder = self._vae = self._connectors = None
+        self._compiled = None
+        from collections import OrderedDict
+
+        self._text_cache = OrderedDict()   # instruction -> (embeds, mask); the reference keeps 4
+
+    # ------------------------------------------------------------------ placement / weights
+    def to(self, *args, **kwargs):
+        self.transformer.to(*args, **kwargs)
+        return self
+
+    def load_weights(self, weights=None):
+        from safetensors import safe_open
+
+        from omni_reason.weights import transformer_weights
+
+        if self.random_weights:
+            g = torch.Generator().manual_seed(1234)
+            loaded = set()
+            with torch.no_grad():
+                for name, p in self.transformer.named_parameters():
+                    t = torch.randn(p.shape, generator=g) * 0.02 if p.dim() >= 2 else 0.02 * torch.randn(p.shape, generator=g)
+                    p.copy_(t.to(p.dtype))
+                    loaded.add(f"transformer.{name}")
+            return loaded
+        path = transformer_weights(self.model_path)
+        files = [path]
+        if path.name.endswith(".index.json"):
+            import json
+            files = sorted({path.parent / f for f in json.loads(path.read_text())["weight_map"].values()})
+
+        def it():
+            for f in files:
+                with safe_open(str(f), framework="pt", device="cpu") as h:
+                    for k in h.keys():
+                        yield k, h.get_tensor(k).to(self.dtype)
+
+        names = self.transformer.load_weights(it())
+        return {f"transformer.{n}" for n in names}
+
+    # ------------------------------------------------------------------ compile
+    def compile_transformer(self, *args, **kwargs):
+        install_omni_reason_attention(self.transformer)
+        options = {**kwargs.pop("options", {}), "model_name": "omni_reason_transformer"}
+        options["compiler_args"] = TRANSFORMER_COMPILER_ARGS
+        kwargs.setdefault("fullgraph", True)
+        kwargs.setdefault("dynamic", False)
+        # The whole DiT forward is one graph per (length bucket, cond/uncond): under Lite every
+        # eager device op is a graph of its own and dtype-changing copies are restricted, so the
+        # top level (patchify, AdaLN, output head) must be compiled too, as MiniMax-H3 does.
+        self.transformer.compile(*args, options=options, **kwargs)
+
+    def compile(self, *args, **kwargs):
+        self.compile_transformer(*args, **kwargs)
+        return self
+
+    # ------------------------------------------------------------------ host stages
+    def _host_text(self, prompt: str):
+        if self.text_mode == "synthetic":
+            import hashlib  # not hash(): str hashes are salted per process, and every TP rank must agree
+
+            g = torch.Generator().manual_seed(int(hashlib.sha256(prompt.encode()).hexdigest()[:8], 16))
+            return torch.randn(1024, self.transformer.caption_dim, generator=g), torch.ones(1024)
+        if self._encoder is None:
+            from transformers import Gemma3TextConfig, Gemma3TextModel, GemmaTokenizerFast
+
+            from omni_reason._vendor.reason.data.encode import GemmaTextEncoder, patch_gemma_mask_value
+            from omni_reason.components import OmniReasonConnectors
+
+            patch_gemma_mask_value()
+            root = Path(self.model_path)
+            cfg = Gemma3TextConfig.from_pretrained(str(root / "text_encoder"), local_files_only=True)
+            text = Gemma3TextModel.from_pretrained(str(root / "text_encoder"), config=cfg, torch_dtype=torch.bfloat16,
+                                                   local_files_only=True).eval().requires_grad_(False)
+            tok = GemmaTokenizerFast.from_pretrained(str(root / "tokenizer"), local_files_only=True)
+            self._connectors = OmniReasonConnectors.from_pretrained(str(root / "connectors"), torch_dtype=torch.bfloat16,
+                                                                    local_files_only=True).eval().requires_grad_(False)
+            enc = GemmaTextEncoder.__new__(GemmaTextEncoder)
+            enc.model, enc.tokenizer, enc.connector = text, tok, self._connectors
+            enc.device, enc.pad_id = torch.device("cpu"), tok.pad_token_id or 0
+            self._encoder = enc
+        hit = self._text_cache.pop(prompt, None)
+        if hit is None:
+            with torch.inference_mode():
+                e = self._encoder.encode(prompt)
+            hit = (e["video_prompt_embeds"].float(), e["prompt_attention_mask"].float())   # (L, D), (L,)
+        self._text_cache[prompt] = hit
+        while len(self._text_cache) > int(os.environ.get("OMNI_REASON_TEXT_CACHE", "4")):
+            self._text_cache.popitem(last=False)
+        return hit
+
+    def _host_vae(self):
+        if self._vae is None:
+            from omni_reason.components import OmniReasonVAE
+
+            self._vae = OmniReasonVAE.from_pretrained(str(Path(self.model_path) / "vae"), torch_dtype=torch.bfloat16,
+                                                      local_files_only=True).eval().requires_grad_(False)
+        return self._vae
+
+    def _encode_media(self, items, frames, start, height, width):
+        from omni_reason._vendor.reason.data.encode import encode_media
+
+        out = []
+        for item in items:
+            if isinstance(item, dict) and "omni_reason_latent" in item:
+                item = torch.as_tensor(item["omni_reason_latent"])
+            if hasattr(item, "shape") and len(item.shape) == 4 and item.shape[0] == 128:
+                out.append(torch.as_tensor(item).float())     # pre-encoded latent (C, F, h, w)
+                continue
+            if self.vae_mode == "none":
+                raise ValueError(f"vae=none needs pre-encoded latents, got {type(item).__name__}")
+            path = getattr(item, "source_path", None)
+            if path:
+                item = path                                    # decoded upload: use the original file
+            elif isinstance(item, list) or hasattr(item, "convert"):
+                item = self._frames_to_file(item)              # frame list / PIL image -> temp file
+            with torch.inference_mode():
+                out.append(encode_media(self._host_vae(), item, frames, [(height, width)], fps=FPS, start=start))
+        return out
+
+    @staticmethod
+    def _frames_to_file(item):
+        """PIL image or frame list -> a temp .png / .mp4 the reference loader reads (lossless png;
+        frames as a 24 fps H.264 clip)."""
+        import tempfile
+
+        import numpy as np
+
+        if hasattr(item, "convert"):
+            path = tempfile.NamedTemporaryFile(suffix=".png", delete=False).name
+            item.convert("RGB").save(path)
+            return path
+        import av
+
+        path = tempfile.NamedTemporaryFile(suffix=".mp4", delete=False).name
+        frames = [np.asarray(f.convert("RGB")) for f in item]
+        with av.open(path, "w") as c:
+            st = c.add_stream("libx264", rate=int(FPS))
+            st.height, st.width, st.pix_fmt = frames[0].shape[0], frames[0].shape[1], "yuv444p"
+            st.options = {"crf": "0"}
+            for fr in frames:
+                for pk in st.encode(av.VideoFrame.from_ndarray(fr, format="rgb24")):
+                    c.mux(pk)
+            for pk in st.encode():
+                c.mux(pk)
+        return path
+
+    # ------------------------------------------------------------------ request -> packed batch
+    def build_batch(self, prompt, sources, references, height, width, frames, windows):
+        from omni_reason._vendor.reason.data.packing import AlignmentType, Condition, RoleType, build_example, collate
+        from omni_reason.media_plan import media_plan
+
+        plan = media_plan(frames, **windows)
+        t0 = time.perf_counter()
+        conds = []
+        for lat in self._encode_media(references, plan["reference"]["num_frames"], plan["reference"]["start"], height, width):
+            conds.append(Condition(lat, role=RoleType.REF, alignment=AlignmentType.UNALIGNED))
+        for lat in self._encode_media(sources, plan["source"]["num_frames"], plan["source"]["start"], height, width):
+            conds.append(Condition(lat, role=RoleType.SOURCE, alignment=AlignmentType.ALIGNED))
+        t1 = time.perf_counter()
+        text, text_mask = self._host_text(prompt)
+        logger.info("[OmniReason] host: media encode %.2fs, text encode %.2fs", t1 - t0, time.perf_counter() - t1)
+        shape = ((frames - 1) // 8 + 1, height // 32, width // 32)
+        ix = self.index
+        ex = build_example(torch.zeros(128, *shape), conds, text=text, text_mask=text_mask, fps=FPS,
+                           null_ref=tuple(ix.get("null_ref", (8, 14))), pad_to=ix.get("pad_to") or None,
+                           pad_to_buckets=ix.get("pad_to_buckets", [1008, 2704, 3696]),
+                           ref_offset_sec=ix.get("ref_offset_sec", 2.0), offset_step=ix.get("offset_step", 1.0))
+        batch = collate([ex])
+        if self.text_mode != "synthetic":
+            batch.context, batch.context_mask = self._connectors.refine(batch.context, batch.context_mask)
+        else:
+            batch.context_mask = None
+        return batch, shape
+
+    def _build_batch_rank0(self, prompt, sources, references, height, width, frames, windows):
+        """Rank 0 runs Gemma + the VAE encoder and packs; the other ranks receive the batch.
+
+        Gemma-3-12B and the VAE in every TP rank would need ~4x their host memory. The packed batch
+        is small (latent tokens, positions, mask, text context), so it travels over the CPU group.
+        """
+        if not dist.is_initialized() or dist.get_world_size() == 1:
+            return self.build_batch(prompt, sources, references, height, width, frames, windows)
+        from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+
+        group = get_world_group().cpu_group
+        payload = [None]
+        if dist.get_rank() == 0:
+            threads = torch.get_num_threads()
+            torch.set_num_threads(max(threads, int(os.environ.get("OMNI_REASON_HOST_THREADS", "8"))))
+            try:
+                payload[0] = self.build_batch(prompt, sources, references, height, width, frames, windows)
+            finally:
+                torch.set_num_threads(threads)
+        dist.broadcast_object_list(payload, src=0, group=group)
+        return payload[0]
+
+    # ------------------------------------------------------------------ sampling
+    def _prepare_static(self, batch):
+        """Per-request host-side tensors -> device: RoPE, structural embedding, mask + kernel bounds, context."""
+        dev, dt = self.device, self.dtype
+        tf = self.transformer
+        cos, sin = rope_tables(batch.positions, tf.heads, tf.head_dim, torch.float32)
+        rope = (cos.to(dt).to(dev), sin.to(dt).to(dev))
+        struct = tuple(t.to(dev) for t in (batch.roles, batch.role_position_ids, batch.alignments,
+                                           batch.modality_ids))
+        mask = batch.attention_mask                       # (B,1,T,T) bool, host
+        lo, hi = row_bounds_from_mask(mask[:, 0])
+        T = mask.shape[-1]
+        s_pad = -(-T // Q_TILE) * Q_TILE
+        heads_local = tf.blocks[0].attn1.heads
+        bmin, bmax = kernel_bounds(lo, hi, heads_local, s_pad)
+        self_mask = {"mask": mask.to(dev), "kv_bounds": (bmin.to(dev), bmax.to(dev))}
+        context = context_mask = None
+        if batch.context is not None:
+            context = batch.context.to(dt).to(dev)
+            if batch.context_mask is not None:
+                context_mask = batch.context_mask.to(dt).to(dev)
+        return rope, struct, self_mask, (context, context_mask)
+
+    def denoise(self, batch, steps, cfg_scale, seed):
+        """Reference sampler: fp32 Euler state, CFG in velocity space, conditions restored each step.
+
+        The state stays on the device; the CFG combine + Euler step + condition restore is one
+        compiled graph (``_update``), so a step is two DiT launches and one small update launch
+        with no host round trip. Noise is drawn on the host from the request seed (every TP rank
+        draws the same tensor).
+        """
+        from omni_reason._vendor.reason.model.diffusion import FlowMatchScheduler
+        from omni_reason.components import OmniReasonScheduler
+
+        sched_dir = Path(self.model_path) / "scheduler"
+        scheduler = (OmniReasonScheduler.from_pretrained(str(sched_dir), local_files_only=True)
+                     if sched_dir.is_dir() else FlowMatchScheduler())
+        dev, dt = self.device, self.dtype
+        rope, struct, self_mask, context = self._prepare_static(batch)
+        dm = batch.denoise_mask.float()                                  # (B,T) host
+        g = torch.Generator().manual_seed(int(seed))
+        noise = torch.randn(batch.tokens.shape, generator=g, dtype=torch.float32)
+        cond_host = batch.tokens.float()
+        x_host = torch.where(dm.unsqueeze(-1).bool(), noise, cond_host)
+        sig = scheduler.sigmas(steps, int(dm[0].sum().item()), "cpu")
+        x = x_host.to(dev)                                               # fp32 state on device
+        cond = cond_host.to(dev)
+        keep = dm.unsqueeze(-1).to(dev)                                  # 1 = target, 0 = condition
+        dm_dev = dm.to(dev)
+        use_cfg = context[0] is not None and cfg_scale != 1.0
+        update = self._get_update()
+        tf = self.transformer
+        sig_dev = [sig[i:i + 1].clone().to(dev) for i in range(steps + 1)]   # uploaded once
+        step_s, previous, t0 = [], None, time.perf_counter()
+        for i in range(steps):
+            xin, ts = self._prep(x, dm_dev, sig_dev[i])
+            with torch.inference_mode():
+                v_c = tf(xin, ts, rope, struct, self_mask, *context)
+                v_u = tf(xin, ts, rope, struct, self_mask, None, None) if use_cfg else v_c
+            x = update(x, v_c, v_u, cond, keep, sig_dev[i], sig_dev[i + 1], cfg_scale if use_cfg else 1.0)
+            if previous is not None:
+                # At most two steps in flight: bounds the Lite runtime's execution queue.
+                await_device_tensor(previous)
+                step_s.append(time.perf_counter() - t0)
+                t0 = time.perf_counter()
+            previous = x
+        x = x.cpu()
+        step_s.append(time.perf_counter() - t0)
+        return x, step_s
+
+    @staticmethod
+    def _update_fn(x, v_c, v_u, cond, keep, s_i, s_n, cfg: float):
+        v = v_u.float() + cfg * (v_c.float() - v_u.float())
+        x = x + v * (s_n - s_i)
+        return keep * x + (1 - keep) * cond
+
+    @staticmethod
+    def _prep_fn(x, dm, s_i, dtype=torch.bfloat16):
+        return x.to(dtype), (dm * s_i).to(dtype)
+
+    def _get_update(self):
+        if self._compiled is None:
+            from vllm_neuron.envs import get_compile_backend_name
+
+            backend = get_compile_backend_name()
+            if "neuron" in backend or "lite" in backend:
+                self._compiled = (
+                    torch.compile(self._update_fn, backend=backend, fullgraph=True, dynamic=False,
+                                  options={"model_name": "omni_reason_update"}),
+                    torch.compile(self._prep_fn, backend=backend, fullgraph=True, dynamic=False,
+                                  options={"model_name": "omni_reason_prep"}),
+                )
+            else:
+                self._compiled = (self._update_fn, self._prep_fn)
+        return self._compiled[0]
+
+    def _prep(self, x, dm, s_i):
+        self._get_update()
+        return self._compiled[1](x, dm, s_i, self.dtype)
+
+    # ------------------------------------------------------------------ forward
+    def parity(self, batch, sigma=0.7):
+        """One conditioned + one unconditioned forward vs the reference fp32 CPU VideoDiT (rank 0).
+
+        Test hook (``extra_args={"omni_reason_parity": true}``): needs the checkpoint on disk
+        (``random_weights`` is not usable here because the reference loads the same file).
+        """
+        import numpy as np
+
+        rope, struct, self_mask, context = self._prepare_static(batch)
+        dm = batch.denoise_mask.float()
+        g = torch.Generator().manual_seed(3)
+        x = torch.where(dm.unsqueeze(-1).bool(), torch.randn(batch.tokens.shape, generator=g), batch.tokens.float())
+        xin = x.to(self.dtype).to(self.device)
+        ts = (dm * sigma).to(self.dtype).to(self.device)
+        times = {}
+        with torch.inference_mode():
+            for name, ctx in (("cond", context), ("uncond", (None, None))):
+                self.transformer(xin, ts, rope, struct, self_mask, *ctx).cpu()
+                t0 = time.perf_counter()
+                y = self.transformer(xin, ts, rope, struct, self_mask, *ctx).cpu().float()
+                times[name] = (time.perf_counter() - t0, y)
+        if not self.is_output_rank:
+            return None
+        from omni_reason.components import OmniReasonTransformer
+        from omni_reason.weights import safe_open, transformer_weights
+
+        ref = OmniReasonTransformer.from_config(OmniReasonTransformer.load_config(
+            str(Path(self.model_path) / "transformer"))).float().eval()
+        with safe_open(transformer_weights(self.model_path)) as f:
+            ref.load_state_dict({k: f.get_tensor(k).float() for k in f.keys()}, strict=True)
+        torch.set_num_threads(min(32, os.cpu_count() or 1))
+        st = dict(roles=batch.roles, role_position_ids=batch.role_position_ids, alignments=batch.alignments,
+                  modality_ids=batch.modality_ids)
+        cmp = lambda y, yr: dict(cos=torch.nn.functional.cosine_similarity(y.flatten(), yr.flatten(), dim=0).item(),
+                                 rel_l2=((y - yr).norm() / yr.norm()).item())
+        out = {}
+        ref_bf = None
+        if os.environ.get("OMNI_REASON_PARITY_BF16_FLOOR", "1") == "1":
+            ref_bf = OmniReasonTransformer.from_config(OmniReasonTransformer.load_config(
+                str(Path(self.model_path) / "transformer"))).to(torch.bfloat16).eval()
+            ref_bf.load_state_dict({k: v.to(torch.bfloat16) for k, v in ref.state_dict().items()}, strict=True)
+        with torch.inference_mode():
+            for name, ctx in (("cond", batch.context), ("uncond", None)):
+                kw = dict(mask=batch.attention_mask, context=None if ctx is None else ctx.float(),
+                          context_mask=None if ctx is None else batch.context_mask, **st)
+                yr = ref(x, dm * sigma, batch.positions, **kw)
+                y = times[name][1]
+                out[name] = dict(device_vs_fp32=cmp(y, yr), finite=bool(torch.isfinite(y).all()),
+                                 device_forward_s=times[name][0])
+                if ref_bf is not None:
+                    kwb = dict(kw, context=None if ctx is None else ctx.to(torch.bfloat16))
+                    yb = ref_bf(x.to(torch.bfloat16), (dm * sigma).to(torch.bfloat16), batch.positions, **kwb).float()
+                    out[name]["cpu_bf16_vs_fp32"] = cmp(yb, yr)
+        return out
+
+    def forward(self, req) -> list[DiffusionOutput]:
+        from omni_reason._vendor.reason.inference.pipeline import target_latent
+
+        t_start = time.perf_counter()
+        if req.num_reqs != 1:
+            raise NotImplementedError("Omni-Reason on Neuron runs one request per batch (max_num_seqs: 1)")
+        params = req.sampling_params_list[0]
+        raw = req.prompts[0]
+        mm = {} if isinstance(raw, str) else dict(raw.get("multi_modal_data") or {})
+        prompt = raw if isinstance(raw, str) else raw.get("prompt")
+        if not prompt:
+            raise ValueError("Omni-Reason requires a task instruction (prompt)")
+        logger.info("[OmniReason] request inputs: %s", {k: type(v).__name__ for k, v in mm.items()})
+        sources = _as_list(mm.pop("video", None))
+        references = _as_list(mm.pop("image", None)) + _as_list(mm.pop("reference_video", None))
+        extra = dict(getattr(params, "extra_args", None) or {})
+        # /v1/videos carries the uploads as multi_modal_data["video"] (video files, in upload order)
+        # and ["image"] (images). It has no role field. extra_params {"num_sources": N} marks the
+        # first N videos as sources and the remaining videos as reference videos (default: every
+        # video is a source). Images are always references.
+        n_src = extra.get("num_sources")
+        if n_src is not None:
+            n_src = int(n_src)
+            if not 1 <= n_src <= len(sources):
+                raise ValueError(f"num_sources={n_src} but {len(sources)} video inputs were sent")
+            references = references + sources[n_src:]
+            sources = sources[:n_src]
+        logger.info("[OmniReason] roles: %d source(s), %d reference(s)", len(sources), len(references))
+        if mm:
+            raise NotImplementedError(f"Omni-Reason: unsupported multi_modal_data keys {sorted(mm)}")
+        if not sources:
+            raise ValueError("Omni-Reason requires at least one source video (multi_modal_data['video'])")
+        height = params.height or DEFAULT_HEIGHT
+        width = params.width or DEFAULT_WIDTH
+        frames = params.num_frames if params.num_frames and params.num_frames > 1 else DEFAULT_FRAMES
+        steps = params.num_inference_steps or DEFAULT_STEPS
+        cfg = params.guidance_scale if params.guidance_scale_provided and params.guidance_scale is not None else DEFAULT_CFG
+        seed = params.seed if params.seed is not None else DEFAULT_SEED
+        windows = {k: extra[k] for k in ("source_frames", "reference_frames", "source_start", "reference_start") if k in extra}
+
+        t0 = time.perf_counter()
+        batch, shape = self._build_batch_rank0(prompt, sources, references, height, width, frames, windows)
+        prep_s = time.perf_counter() - t0
+        if extra.get("omni_reason_parity"):
+            res = self.parity(batch)
+            logger.info("[OmniReason] parity %s", res)
+            return [DiffusionOutput(output=None if res is None else {"parity": res, "tokens": batch.tokens.shape[1]})]
+        if extra.get("omni_reason_sampling_parity"):
+            x, step_s = self.denoise(batch, steps, cfg, seed)
+            dev_lat = target_latent(x, batch.segment_boundaries, *shape)
+            if not self.is_output_rank:
+                return [DiffusionOutput(output=None)]
+            from omni_reason._vendor.reason.inference.pipeline import generate
+            from omni_reason.components import OmniReasonScheduler, OmniReasonTransformer
+            from omni_reason.weights import safe_open, transformer_weights
+
+            ref = OmniReasonTransformer.from_config(OmniReasonTransformer.load_config(
+                str(Path(self.model_path) / "transformer"))).float().eval()
+            with safe_open(transformer_weights(self.model_path)) as f:
+                ref.load_state_dict({k: f.get_tensor(k).float() for k in f.keys()}, strict=True)
+            torch.set_num_threads(min(32, os.cpu_count() or 1))
+            sched = OmniReasonScheduler.from_pretrained(str(Path(self.model_path) / "scheduler"), local_files_only=True)
+            with torch.inference_mode():
+                ref_lat, _ = generate(ref, None, batch, tuple(shape), steps=steps, cfg_scale=cfg, scheduler=sched,
+                                      seed=seed, log=lambda *a, **k: None)
+            ref_lat = ref_lat.float()
+            res = dict(cos=torch.nn.functional.cosine_similarity(dev_lat.flatten(), ref_lat.flatten(), dim=0).item(),
+                       rel_l2=((dev_lat - ref_lat).norm() / ref_lat.norm()).item(), steps=steps, cfg=cfg,
+                       tokens=batch.tokens.shape[1], dev_std=dev_lat.std().item(), ref_std=ref_lat.std().item())
+            logger.info("[OmniReason] sampling parity %s", res)
+            return [DiffusionOutput(output={"sampling_parity": res})]
+        t0 = time.perf_counter()
+        x, step_s = self.denoise(batch, steps, cfg, seed)
+        denoise_s = time.perf_counter() - t0
+        latent = target_latent(x, batch.segment_boundaries, *shape)
+        t0 = time.perf_counter()
+        if self.vae_mode == "none":
+            video = latent
+        elif self.is_output_rank:
+            # The plugin pins each worker to one host thread (one Lite worker per core); the VAE
+            # decode runs on rank 0's host after sampling, so give it the reference's decode pool.
+            threads = torch.get_num_threads()
+            torch.set_num_threads(int(os.environ.get("OMNI_REASON_HOST_THREADS", "8")))
+            try:
+                with torch.inference_mode():
+                    video = self._host_vae().decode(latent.to(torch.bfloat16)).float()
+            finally:
+                torch.set_num_threads(threads)
+        else:
+            video = None
+        decode_s = time.perf_counter() - t0
+        logger.info("[OmniReason] %dx%dx%d tokens=%d steps=%d cfg=%.2f: prepare %.2fs, denoise %.2fs "
+                    "(warm step %.3fs), decode %.2fs, total %.2fs", height, width, frames, batch.tokens.shape[1],
+                    steps, cfg, prep_s, denoise_s, sorted(step_s)[len(step_s) // 2], decode_s,
+                    time.perf_counter() - t_start)
+        if not self.is_output_rank:
+            return [DiffusionOutput(output=None)]
+        return [DiffusionOutput(output=video)]
