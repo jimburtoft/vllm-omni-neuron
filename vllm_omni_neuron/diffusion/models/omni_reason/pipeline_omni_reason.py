@@ -351,9 +351,13 @@ class NeuronOmniReasonPipeline(nn.Module):
         rope, struct, self_mask, context = self._prepare_static(batch)
         dm = batch.denoise_mask.float()                                  # (B,T) host
         g = torch.Generator().manual_seed(int(seed))
-        noise = torch.randn(batch.tokens.shape, generator=g, dtype=torch.float32)
-        cond_host = batch.tokens.float()
-        x_host = torch.where(dm.unsqueeze(-1).bool(), noise, cond_host)
+        # Reference numerics (``inference.pipeline.generate`` + ``sample``): the packed tokens and the
+        # noise are bf16 on the device, so the initial state and the restored conditions are the
+        # bf16 values widened to fp32.
+        noise = torch.randn(batch.tokens.shape, generator=g, dtype=torch.float32).to(dt)
+        tokens = batch.tokens.to(dt)
+        x_host = torch.where(dm.unsqueeze(-1).bool(), noise, tokens).float()
+        cond_host = x_host
         sig = scheduler.sigmas(steps, int(dm[0].sum().item()), "cpu")
         x = x_host.to(dev)                                               # fp32 state on device
         cond = cond_host.to(dev)
@@ -382,7 +386,8 @@ class NeuronOmniReasonPipeline(nn.Module):
 
     @staticmethod
     def _update_fn(x, v_c, v_u, cond, keep, s_i, s_n, cfg: float):
-        v = v_u.float() + cfg * (v_c.float() - v_u.float())
+        # CFG combine in the model dtype, then the fp32 Euler step (reference ``Denoiser`` + ``euler_step``).
+        v = (v_u + cfg * (v_c - v_u)).float()
         x = x + v * (s_n - s_i)
         return keep * x + (1 - keep) * cond
 
@@ -543,7 +548,10 @@ class NeuronOmniReasonPipeline(nn.Module):
         latent = target_latent(x, batch.segment_boundaries, *shape)
         dump = os.environ.get("OMNI_REASON_DUMP_LATENT")
         if dump and self.is_output_rank:
-            torch.save(latent.float(), os.path.join(dump, f"latent_{frames}f_{int(time.time() * 1000)}.pt"))
+            stamp = int(time.time() * 1000)
+            torch.save(latent.float(), os.path.join(dump, f"latent_{frames}f_{stamp}.pt"))
+            torch.save({k: v for k, v in vars(batch).items() if isinstance(v, torch.Tensor)},
+                       os.path.join(dump, f"batch_{frames}f_{stamp}.pt"))
         t0 = time.perf_counter()
         if self.vae_mode == "none":
             video = latent
