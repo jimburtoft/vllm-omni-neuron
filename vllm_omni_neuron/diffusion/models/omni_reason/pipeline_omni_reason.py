@@ -541,6 +541,9 @@ class NeuronOmniReasonPipeline(nn.Module):
         x, step_s = self.denoise(batch, steps, cfg, seed)
         denoise_s = time.perf_counter() - t0
         latent = target_latent(x, batch.segment_boundaries, *shape)
+        dump = os.environ.get("OMNI_REASON_DUMP_LATENT")
+        if dump and self.is_output_rank:
+            torch.save(latent.float(), os.path.join(dump, f"latent_{frames}f_{int(time.time() * 1000)}.pt"))
         t0 = time.perf_counter()
         if self.vae_mode == "none":
             video = latent
