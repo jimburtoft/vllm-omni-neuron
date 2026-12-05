@@ -310,7 +310,9 @@ class NeuronOmniReasonPipeline(nn.Module):
         payload = [None]
         if dist.get_rank() == 0:
             threads = torch.get_num_threads()
-            torch.set_num_threads(max(threads, int(os.environ.get("OMNI_REASON_HOST_THREADS", "8"))))
+            # 4 threads, as the reference conditioning process: the bf16 CPU text encoder's reduction
+            # order (hence its exact output) depends on the thread count.
+            torch.set_num_threads(int(os.environ.get("OMNI_REASON_HOST_THREADS", "4")))
             try:
                 payload[0] = self.build_batch(prompt, sources, references, height, width, frames, windows)
             finally:
@@ -567,7 +569,7 @@ class NeuronOmniReasonPipeline(nn.Module):
             # The plugin pins each worker to one host thread (one Lite worker per core); the VAE
             # decode runs on rank 0's host after sampling, so give it the reference's decode pool.
             threads = torch.get_num_threads()
-            torch.set_num_threads(int(os.environ.get("OMNI_REASON_HOST_THREADS", "8")))
+            torch.set_num_threads(int(os.environ.get("OMNI_REASON_DECODE_THREADS", "6")))   # reference default
             try:
                 with torch.inference_mode():
                     video = self._host_vae().decode(latent.to(torch.bfloat16)).float()
