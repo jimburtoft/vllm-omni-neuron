@@ -4,7 +4,7 @@ myst:
     description: "Model card for Omni-Reason-1 on AWS Trainium with the vLLM Omni Neuron plugin: video-to-video with source and reference conditioning, masked self-attention through attention_cte key bounds, TP4 on one Trainium2 chip, OpenAI /v1/videos serving."
     keywords: "Omni-Reason, Omni-Reason-1, LTX-2.3, video-to-video, TV2V, RV2V, diffusion, vLLM Omni, Neuron, Trainium, trn2"
     content_type: "model-card"
-    date-modified: "2026-12-04"
+    date-modified: "2026-12-05"
 ---
 
 # Omni-Reason-1 Model Card
@@ -32,14 +32,19 @@ top of them:
 | Video only | No audio stream |
 
 **Compatible checkpoint:** [Omni-Reason/Omni-Reason-1](https://huggingface.co/Omni-Reason/Omni-Reason-1)
-(release v1.0.0, diffusers component layout: `transformer/ vae/ text_encoder/ tokenizer/ connectors/
-scheduler/ model_index.json`). The release is gated; request access from the authors.
+(release v1.0.0, public; diffusers component layout `transformer/ vae/ text_encoder/ tokenizer/ connectors/
+scheduler/ model_index.json`). Tested at the runtime revision the repository pins,
+`ad7ecffded453e2d09ede20fa0dc013bcf39ffd4`:
+
+```bash
+hf download Omni-Reason/Omni-Reason-1 --revision ad7ecffded453e2d09ede20fa0dc013bcf39ffd4 --local-dir Omni-Reason-1
+```
 
 ## Supported features
 
 | Feature | Status | Notes |
 |---|---|---|
-| TV2V (instruction + source video) | ✅ | `/v1/videos` `input_reference` upload, or `multi_modal_data["video"]` offline |
+| TV2V (instruction + source video) | ✅ | `/v1/videos` `input_references` upload, or `multi_modal_data["video"]` offline |
 | RV2V (+ reference images / videos) | ✅ | `input_references` uploads; `extra_params={"num_sources": N}` marks the first N videos as sources |
 | Shipped buckets 1008 / 2704 / 3696 tokens | ✅ | One DiT graph per bucket and per CFG branch |
 | Tensor parallelism | ✅ | TP4 on one Trainium2 chip (4 NeuronCores, LNC=2) |
@@ -66,54 +71,58 @@ The dense mask stays on `AttentionMetadata.attn_mask`; the key bounds ride in
 `AttentionMetadata.extra["kv_bounds"]`, so every non-kernel backend computes the same masked
 attention.
 
-## Testing without the release weights
-
-The release is gated. To exercise the full path with real (non-random) weights, build the
-pre-fine-tuning base model, LTX-2.3 22B, in the release layout. Its video stream maps 1:1 onto the
-Omni-Reason DiT; the structural embedding is zero (its training init) and the text registers come
-from LTX's connector:
-
-```bash
-python examples/omni_reason/build_inherited_components.py --src omni-reason --ltx ltx-2.3-22b-dev.safetensors \
-  --gemma gemma-3-12b-it-qat-q4_0-unquantized --out base
-OMNI_REASON_SRC=omni-reason/model python examples/omni_reason/ltx_to_omni_transformer.py \
-  --ltx ltx-2.3-22b-dev.safetensors --out base/transformer
-```
-
-This base model produces coherent video, but it does not solve the tasks (the paper reports 2/170
-task passes for LTX-2.3 Base); it mostly reproduces the source. Random transformer weights produce
-abstract, kaleidoscope-like patterns -- that is expected and not a pipeline defect.
-
 ## Accuracy
 
-Measured with a random-initialized 48-layer transformer in the release layout (the release
-weights were not available), against the repository's reference `VideoDiT` in fp32 on the host:
+Release weights, one Trainium2 chip, compared with the authors' own Trainium runner
+(`model/Dockerfile.neuron` + `model/neuron.sh`, PyTorch Native, same chip and inputs, seed 42, 50 steps,
+CFG 1.5) on the release's two examples:
 
-| Check | Result |
-|---|---|
-| Port vs reference, CPU fp32, same weights (4 layers) | rel-L2 6e-7 (exact up to rounding) |
-| Device fp32 (TP4) vs reference fp32, one forward | rel-L2 8.6e-5 |
-| Device bf16 (TP4) vs reference fp32, 48 layers | cos 0.9706 / 0.9725 (cond / uncond) -- equal to CPU bf16 vs fp32 (0.9706 / 0.9725) |
-| 50-step sampling, device fp32 vs reference fp32 (4 layers, 2704 tokens) | rel-L2 1.5e-5 |
-| 50-step sampling, device bf16 vs reference fp32 (4 layers, 2704 tokens) | cos 0.9994 |
-| `attention_cte` bounds vs dense-mask SDPA fp32 (8 heads, T = 1008 / 2704 / 3696) | rel-L2 0.0028 (bf16 SDPA: 0.0023) |
+| Case | Packed batch (tokens, positions, mask, text context) | Final latent | Decoded video |
+|---|---|---|---|
+| robot, 25 frames | bit-identical | cos 0.99994, rel-L2 1.1 % | PSNR 38.3 dB |
+| colorization + reference image, 49 frames | bit-identical | cos 0.99992, rel-L2 1.2 % | PSNR 35.9 dB |
+| robot, 97 frames | bit-identical | cos 0.99994, rel-L2 1.1 % | PSNR 37.8 dB |
 
-Random 0.02-std weights amplify bf16 noise far more than trained weights; validate task outputs
-against the authors' reference outputs with the release weights.
+The inputs to the DiT are bit-identical, so the remaining ~1 % comes from different bf16 kernels in the
+50-step loop (NKI `attention_cte` and vLLM parallel linears here, compiler-lowered SDPA there). For
+scale, the authors' CUDA answer for the robot example sits at 28.4 dB from the authors' Trainium answer and
+28.3 dB from this pipeline's. Repeated requests are bit-identical.
+
+Component checks (random weights): port vs the reference `VideoDiT` on the host in fp32, rel-L2 6e-7;
+`attention_cte` with key bounds vs dense-mask SDPA (fp32), rel-L2 0.0028 at all three buckets.
 
 ## Performance
 
-Trainium2, one chip (trn2.3xlarge), TP4, bf16, 50 steps, CFG 1.5, 256x448, random 48-layer
-weights. Warm request; the first request at a new bucket compiles that bucket (~1.5 min).
+Release weights, trn2.3xlarge (one chip), TP4, bf16, 50 steps, CFG 1.5, 256x448, warm server
+(the first request at each bucket compiles it, about 1.5-2 min):
 
-| Request | Tokens | DiT sampling | End to end (`/v1/videos/sync`) | Repository PyTorch Native runner, same chip (sampling) |
+| Request | Tokens | DiT sampling | `/v1/videos/sync` end to end | Authors' PyTorch Native sampling path, same chip, warm |
 |---|---|---|---|---|
-| TV2V, 25 frames | 1,008 | 12.3 s | 23 s | 11.95 s |
-| RV2V, 25 frames + reference image | 2,704 | 28.0 s | 42 s | 31.5 s (49 frames + reference) |
-| TV2V, 97 frames | 3,696 | 38.8 s | 83 s | 45.9 s |
+| robot, 25 frames | 1,008 | 12.3 s | 19.5 s | 11.95 s (published receipt: 12.06 s) |
+| colorization + reference, 49 frames | 2,704 | 27.9 s | 46.0 s | 31.5 s |
+| robot, 97 frames | 3,696 | 38.8 s | 75.8 s | 45.9 s |
 
-End to end includes the host Gemma-3 text encode (13 s on a cache miss; up to four instructions are
-cached), the host VAE encode of the inputs and the host VAE decode (4 s at 25 frames, 26 s at 97).
+The last column is the authors' sampling path (`neuron/runner.py`: same model build, TP plan and
+compiled blocks) timed warm on the same SDK; the published receipt has a warm value only for robot-25
+(its 49- and 97-frame rows include first-request compilation).
+
+End to end includes the host Gemma-3 text encode (8 s on a cache miss; four instructions are cached),
+the host VAE encode of the inputs and the host VAE decode (2.5 s / 8 s / 18 s).
+
+## Sending inputs
+
+Send videos with `input_references` (not `input_reference`). `input_references` keeps every upload as
+the original file, which the Omni-Reason loader resamples to 24 fps exactly as the reference does.
+`input_reference` decodes a video upload into its first `num_frames` frames at the native rate, so a
+non-24 fps source (the robot example is 15 fps) gets a different time window; the pipeline logs a
+warning when that happens.
+
+## Testing without the release weights
+
+Random transformer weights produce abstract, kaleidoscope-like video; that is expected. For a coherent
+pre-fine-tuning model, build LTX-2.3 22B in the release layout (`examples/omni_reason/build_inherited_components.py`
+and `ltx_to_omni_transformer.py`). It does not solve the tasks (the paper reports 2/170 task passes for
+LTX-2.3 Base).
 
 ## Install
 
@@ -144,7 +153,7 @@ TV2V:
 ```bash
 curl --fail-with-body -X POST http://localhost:8091/v1/videos/sync \
   -F "prompt=Highlight the visible robot in green." \
-  -F "input_reference=@input.mp4" \
+  -F "input_references=@input.mp4" \
   -F "width=448" -F "height=256" -F "num_frames=25" \
   -F "num_inference_steps=50" -F "guidance_scale=1.5" -F "seed=42" -F "fps=24" \
   -o answer.mp4
