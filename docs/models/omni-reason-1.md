@@ -66,6 +66,24 @@ The dense mask stays on `AttentionMetadata.attn_mask`; the key bounds ride in
 `AttentionMetadata.extra["kv_bounds"]`, so every non-kernel backend computes the same masked
 attention.
 
+## Testing without the release weights
+
+The release is gated. To exercise the full path with real (non-random) weights, build the
+pre-fine-tuning base model, LTX-2.3 22B, in the release layout. Its video stream maps 1:1 onto the
+Omni-Reason DiT; the structural embedding is zero (its training init) and the text registers come
+from LTX's connector:
+
+```bash
+python examples/omni_reason/build_inherited_components.py --src omni-reason --ltx ltx-2.3-22b-dev.safetensors \
+  --gemma gemma-3-12b-it-qat-q4_0-unquantized --out base
+OMNI_REASON_SRC=omni-reason/model python examples/omni_reason/ltx_to_omni_transformer.py \
+  --ltx ltx-2.3-22b-dev.safetensors --out base/transformer
+```
+
+This base model produces coherent video, but it does not solve the tasks (the paper reports 2/170
+task passes for LTX-2.3 Base); it mostly reproduces the source. Random transformer weights produce
+abstract, kaleidoscope-like patterns -- that is expected and not a pipeline defect.
+
 ## Accuracy
 
 Measured with a random-initialized 48-layer transformer in the release layout (the release
