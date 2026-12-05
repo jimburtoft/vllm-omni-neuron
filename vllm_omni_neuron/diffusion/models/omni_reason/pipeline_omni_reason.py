@@ -224,6 +224,14 @@ class NeuronOmniReasonPipeline(nn.Module):
                 continue
             if self.vae_mode == "none":
                 raise ValueError(f"vae=none needs pre-encoded latents, got {type(item).__name__}")
+            if isinstance(item, list) and getattr(item, "source_path", None) is None:
+                # A /v1/videos `input_reference` video arrives as decoded frames (the first
+                # `num_frames`, native rate, no file). The reference loader resamples the original file
+                # to 24 fps; re-timing decoded frames cannot match it for non-24 fps sources. Upload
+                # videos with `input_references` (passed as files) for the reference result.
+                logger.warning("[OmniReason] video input arrived as %d decoded frames, not a file: the 24 fps "
+                               "resampling of the reference loader is not applied. Send videos with "
+                               "input_references to keep the original file.", len(item))
             path = getattr(item, "source_path", None)
             if path:
                 item = path                                    # decoded upload: use the original file
