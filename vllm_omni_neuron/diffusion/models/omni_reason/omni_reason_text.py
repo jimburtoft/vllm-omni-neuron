@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Gemma-3 text encoder of Omni-Reason-1 on Neuron (TP over the DiT's TP group).
+
+Reuses the plugin's ``ltx2_gemma_te.Gemma3TextEncoderTP`` (the Gemma-3-12B text model as one
+compiled graph: fp32 RMSNorm / Q.K / softmax, TP-split heads and MLP) loaded from the Omni-Reason
+``text_encoder/`` component. Every TP rank must call ``hidden_states`` at the same time.
+
+Contract with the reference ``GemmaTextEncoder._hidden_states``: the reference left-pads the
+instruction to 1024 tokens and runs Gemma with the padding mask. Gemma is causal and a pad key is
+never attended, so the real tokens' hidden states do not depend on the padding; this encoder runs
+only the real tokens (right-padded to the smallest bucket) and scatters them into the
+left-padded 1024 layout with zeros on the pad rows. The reference feature extractor normalizes
+per token with the mask, so pad rows do not influence real rows. The result is compared with the
+host encoder at the context level (after the feature extractor).
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from types import SimpleNamespace
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+
+class NeuronGemma:
+    def __init__(self, text_encoder_dir: str, device: torch.device, dtype: torch.dtype = torch.bfloat16):
+        from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+        from vllm.distributed import tensor_model_parallel_all_reduce
+
+        from vllm_omni_neuron.diffusion.models.ltx2 import ltx2_gemma_te as gte
+
+        self.gte = gte
+        tp = get_tensor_model_parallel_world_size()
+        rank = get_tensor_model_parallel_rank() if tp > 1 else 0
+        self.model = gte.Gemma3TextEncoderTP(tp=tp, tp_group=None,
+                                             all_reduce=lambda x, g: tensor_model_parallel_all_reduce(x)).eval()
+        prev = torch.get_default_dtype()
+        torch.set_default_dtype(dtype)
+        try:
+            gte.load_gemma_shard(self.model, text_encoder_dir, rank, dtype)
+        finally:
+            torch.set_default_dtype(prev)
+        self.model.to(device)
+        self.device = device
+        self._compiled = None
+
+    def _run(self, *args):
+        if self._compiled is None:
+            from vllm_neuron.envs import get_compile_backend_name
+
+            self._compiled = torch.compile(self.model, backend=get_compile_backend_name(), fullgraph=True,
+                                           options={"model_name": "omni_reason_gemma"})
+        return self._compiled(*args)
+
+    @torch.no_grad()
+    def hidden_states(self, input_ids: torch.Tensor, attention_mask: torch.Tensor):
+        """Left-padded (1, L) ids/mask (the reference tokenizer contract) -> transformers-style output
+        with ``.hidden_states`` = 49 tensors (1, L, 3840), fp32 host, zeros on pad rows."""
+        gte = self.gte
+        t0 = time.perf_counter()
+        keep = attention_mask[0].bool().cpu()
+        real = input_ids[0].cpu()[keep]
+        n = int(real.numel())
+        length = gte.bucket_for(n)
+        padded = torch.cat([real, real.new_zeros(length - n)])
+        rope = gte.rope_tables(length, torch.float32)
+        tables = [*rope["full"], *rope["sliding"], gte.causal_mask(length, n)]
+        hs = self._run(padded[None].to(self.device), *(t.to(self.device) for t in tables))   # (49, 1, Lb, D)
+        hs = hs.cpu().float()[:, 0, :n]
+        L = input_ids.shape[1]
+        out = torch.zeros(hs.shape[0], 1, L, hs.shape[-1])
+        out[:, 0, keep] = hs
+        logger.info("[OmniReason] Neuron Gemma: %d tokens (bucket %d), %.2fs", n, length, time.perf_counter() - t0)
+        return SimpleNamespace(hidden_states=tuple(out.unbind(0)))

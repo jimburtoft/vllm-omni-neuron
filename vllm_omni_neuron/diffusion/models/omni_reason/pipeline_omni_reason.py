@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from collections import OrderedDict
 from pathlib import Path
 
 import torch
@@ -107,6 +108,18 @@ class NeuronOmniReasonPipeline(nn.Module):
         self.random_weights = bool(mc.pop("random_weights", False))
         self.text_mode = mc.pop("text_encoder", "host")       # host | synthetic (tests, no Gemma)
         self.vae_mode = mc.pop("vae", "host")                 # host | none (latent output, tests)
+        # "reuse" (exact reference sampling) | "fast" (opt-in prefix reuse for the unconditioned
+        # pass; a request can override with extra_params {"optimization": ...}).
+        self.optimization = mc.pop("optimization", "reuse")
+        # Video VAE placement: "neuron" (rank 0's core, the plugin's LTX-2 piecewise VAE) or "host".
+        self.video_vae = mc.pop("video_vae", os.environ.get("OMNI_REASON_VIDEO_VAE", "neuron"))
+        self._nvae = None
+        # Gemma placement: "neuron" (TP over the DiT ranks) or "host" (rank 0's CPU, the reference).
+        self.text_device = mc.pop("text_device", os.environ.get("OMNI_REASON_TEXT_DEVICE", "neuron"))
+        self._ngemma = None
+        # Startup warm-up: a list of [frames, n_ref_video, n_ref_image] request shapes (or "default"
+        # = the three shipped buckets) compiled at load so the first request does not compile.
+        self.warmup = mc.pop("warmup", os.environ.get("OMNI_REASON_WARMUP", ""))
         cfg = OmniReasonTransformer3DModel.load_config(os.path.join(self.model_path, "transformer"))
         cfg.update({k: v for k, v in mc.items() if k in ("layers",)})
         self.transformer = OmniReasonTransformer3DModel(**cfg)
@@ -167,10 +180,52 @@ class NeuronOmniReasonPipeline(nn.Module):
 
     def compile(self, *args, **kwargs):
         self.compile_transformer(*args, **kwargs)
+        if self.warmup:
+            self.run_warmup()
         return self
 
+    WARMUP_DEFAULT = ((25, 0, 0), (25, 0, 1), (97, 0, 0))     # buckets 1008 / 2704 / 3696
+
+    @torch.no_grad()
+    def run_warmup(self):
+        """Compile every graph of the configured request shapes before serving.
+
+        Synthetic latents (random, right shape) and a fixed instruction run through the real
+        path: Neuron Gemma, packing, the conditioned / unconditioned DiT graphs (and the prefix
+        reuse graphs when optimization="fast"), the update graph and the Neuron VAE encode +
+        decode, with 2 sampling steps. Every rank runs it (collectives)."""
+        import json as _json
+
+        shapes = self.WARMUP_DEFAULT if self.warmup in ("default", "1", True, "true") else [
+            tuple(x) for x in (_json.loads(self.warmup) if isinstance(self.warmup, str) else self.warmup)]
+        t_all = time.perf_counter()
+        g = torch.Generator().manual_seed(0)
+        h, w = DEFAULT_HEIGHT, DEFAULT_WIDTH
+        for frames, n_vid, n_img in shapes:
+            t0 = time.perf_counter()
+            lf = (frames - 1) // 8 + 1
+            src = [{"omni_reason_latent": torch.randn(128, lf, h // 32, w // 32, generator=g)}]
+            refs = [{"omni_reason_latent": torch.randn(128, lf, h // 32, w // 32, generator=g)} for _ in range(n_vid)]
+            refs += [{"omni_reason_latent": torch.randn(128, 1, h // 32, w // 32, generator=g)} for _ in range(n_img)]
+            batch, shape = self._build_batch_rank0("warm-up", src, refs, h, w, frames, {})
+            for opt in ("reuse", "fast") if self.optimization == "fast" else ("reuse",):
+                x, _ = self.denoise(batch, 2, DEFAULT_CFG, 0, opt)
+            if self.vae_mode != "none" and self.video_vae == "neuron" and self.is_output_rank:
+                from omni_reason._vendor.reason.inference.pipeline import target_latent
+
+                lat = target_latent(x, batch.segment_boundaries, *shape)
+                self._neuron_vae().decode(self._host_vae(), lat)
+                self._neuron_vae().encode(torch.zeros(1, 3, frames, h, w))
+                if n_img:
+                    self._neuron_vae().encode(torch.zeros(1, 3, 1, h, w))
+            logger.info("[OmniReason] warm-up %s (tokens %d): %.1fs", (frames, n_vid, n_img), batch.tokens.shape[1],
+                        time.perf_counter() - t0)
+        self._text_cache.pop("warm-up", None)
+        self.__dict__.get("_text_seen", {}).pop("warm-up", None)
+        logger.info("[OmniReason] warm-up done: %.1fs", time.perf_counter() - t_all)
+
     # ------------------------------------------------------------------ host stages
-    def _host_text(self, prompt: str):
+    def _host_text(self, prompt: str, gemma_out=None):
         if self.text_mode == "synthetic":
             import hashlib  # not hash(): str hashes are salted per process, and every TP rank must agree
 
@@ -184,9 +239,13 @@ class NeuronOmniReasonPipeline(nn.Module):
 
             patch_gemma_mask_value()
             root = Path(self.model_path)
-            cfg = Gemma3TextConfig.from_pretrained(str(root / "text_encoder"), local_files_only=True)
-            text = Gemma3TextModel.from_pretrained(str(root / "text_encoder"), config=cfg, torch_dtype=torch.bfloat16,
-                                                   local_files_only=True).eval().requires_grad_(False)
+            if self.text_device == "neuron":
+                text = None                                      # Gemma runs on Neuron (_neuron_text)
+            else:
+                cfg = Gemma3TextConfig.from_pretrained(str(root / "text_encoder"), local_files_only=True)
+                text = Gemma3TextModel.from_pretrained(str(root / "text_encoder"), config=cfg,
+                                                       torch_dtype=torch.bfloat16,
+                                                       local_files_only=True).eval().requires_grad_(False)
             tok = GemmaTokenizerFast.from_pretrained(str(root / "tokenizer"), local_files_only=True)
             self._connectors = OmniReasonConnectors.from_pretrained(str(root / "connectors"), torch_dtype=torch.bfloat16,
                                                                     local_files_only=True).eval().requires_grad_(False)
@@ -195,6 +254,12 @@ class NeuronOmniReasonPipeline(nn.Module):
             enc.device, enc.pad_id = torch.device("cpu"), tok.pad_token_id or 0
             self._encoder = enc
         hit = self._text_cache.pop(prompt, None)
+        if hit is None and gemma_out is not None:
+            # Neuron Gemma hidden states (all ranks computed them) -> the reference feature extractor
+            ids_mask = gemma_out
+            with torch.inference_mode():
+                feats, mask = self._connectors.extract(ids_mask[1].hidden_states, ids_mask[0], padding_side="left")
+            hit = (feats[0].to(torch.bfloat16).float(), mask[0].float())
         if hit is None:
             with torch.inference_mode():
                 e = self._encoder.encode(prompt)
@@ -211,6 +276,21 @@ class NeuronOmniReasonPipeline(nn.Module):
             self._vae = OmniReasonVAE.from_pretrained(str(Path(self.model_path) / "vae"), torch_dtype=torch.bfloat16,
                                                       local_files_only=True).eval().requires_grad_(False)
         return self._vae
+
+    def _neuron_vae(self):
+        if self._nvae is None:
+            from .omni_reason_vae import NeuronVAE
+
+            cache = os.environ.get("OMNI_REASON_CACHE", os.path.expanduser("~/.cache/omni_reason"))
+            self._nvae = NeuronVAE(Path(self.model_path) / "vae", cache, self.device, torch.bfloat16)
+        return self._nvae
+
+    def _vae_for_encode(self):
+        """An object with ``encode(video)`` for the reference ``encode_media``: the Neuron encoder
+        (rank 0 only; the caller runs on rank 0) or the host VAE."""
+        if self.video_vae == "neuron" and self.is_output_rank:
+            return self._neuron_vae()
+        return self._host_vae()
 
     def _encode_media(self, items, frames, start, height, width):
         from omni_reason._vendor.reason.data.encode import encode_media
@@ -238,7 +318,7 @@ class NeuronOmniReasonPipeline(nn.Module):
             elif isinstance(item, list) or hasattr(item, "convert"):
                 item = self._frames_to_file(item)              # frame list / PIL image -> temp file
             with torch.inference_mode():
-                out.append(encode_media(self._host_vae(), item, frames, [(height, width)], fps=FPS, start=start))
+                out.append(encode_media(self._vae_for_encode(), item, frames, [(height, width)], fps=FPS, start=start))
         return out
 
     @staticmethod
@@ -269,7 +349,7 @@ class NeuronOmniReasonPipeline(nn.Module):
         return path
 
     # ------------------------------------------------------------------ request -> packed batch
-    def build_batch(self, prompt, sources, references, height, width, frames, windows):
+    def build_batch(self, prompt, sources, references, height, width, frames, windows, gemma_out=None):
         from omni_reason._vendor.reason.data.packing import AlignmentType, Condition, RoleType, build_example, collate
         from omni_reason.media_plan import media_plan
 
@@ -281,7 +361,7 @@ class NeuronOmniReasonPipeline(nn.Module):
         for lat in self._encode_media(sources, plan["source"]["num_frames"], plan["source"]["start"], height, width):
             conds.append(Condition(lat, role=RoleType.SOURCE, alignment=AlignmentType.ALIGNED))
         t1 = time.perf_counter()
-        text, text_mask = self._host_text(prompt)
+        text, text_mask = self._host_text(prompt, gemma_out)
         logger.info("[OmniReason] host: media encode %.2fs, text encode %.2fs", t1 - t0, time.perf_counter() - t1)
         shape = ((frames - 1) // 8 + 1, height // 32, width // 32)
         ix = self.index
@@ -296,14 +376,45 @@ class NeuronOmniReasonPipeline(nn.Module):
             batch.context_mask = None
         return batch, shape
 
+    def _neuron_text(self, prompt):
+        """Neuron Gemma on every TP rank (collective): (mask, output) in the reference tokenizer
+        contract, or None (host text, synthetic text, or a cached instruction)."""
+        if self.text_mode == "synthetic" or self.text_device != "neuron":
+            return None
+        # Every rank keeps the same LRU of instructions (all ranks see the same request order), so
+        # every rank takes the same skip/run decision for the collective encoder; rank 0's
+        # _text_cache holds the matching contexts.
+        seen = self.__dict__.setdefault("_text_seen", OrderedDict())
+        if prompt in seen:
+            seen.move_to_end(prompt)
+            return None
+        seen[prompt] = True
+        while len(seen) > int(os.environ.get("OMNI_REASON_TEXT_CACHE", "4")):
+            seen.popitem(last=False)
+        from transformers import GemmaTokenizerFast
+
+        from omni_reason._vendor.reason.data.packing import GEMMA_PAD_LEN
+
+        from .omni_reason_text import NeuronGemma
+
+        if self._ngemma is None:
+            root = Path(self.model_path)
+            self._ngemma = (NeuronGemma(str(root / "text_encoder"), self.device),
+                            GemmaTokenizerFast.from_pretrained(str(root / "tokenizer"), local_files_only=True))
+        gemma, tok = self._ngemma
+        tok.padding_side = "left"
+        enc = tok(prompt.strip(), padding="max_length", max_length=GEMMA_PAD_LEN, truncation=True, return_tensors="pt")
+        return enc.attention_mask, gemma.hidden_states(enc.input_ids, enc.attention_mask)
+
     def _build_batch_rank0(self, prompt, sources, references, height, width, frames, windows):
         """Rank 0 runs Gemma + the VAE encoder and packs; the other ranks receive the batch.
 
         Gemma-3-12B and the VAE in every TP rank would need ~4x their host memory. The packed batch
         is small (latent tokens, positions, mask, text context), so it travels over the CPU group.
         """
+        gemma_out = self._neuron_text(prompt)
         if not dist.is_initialized() or dist.get_world_size() == 1:
-            return self.build_batch(prompt, sources, references, height, width, frames, windows)
+            return self.build_batch(prompt, sources, references, height, width, frames, windows, gemma_out)
         from vllm_omni.diffusion.distributed.parallel_state import get_world_group
 
         group = get_world_group().cpu_group
@@ -314,7 +425,7 @@ class NeuronOmniReasonPipeline(nn.Module):
             # order (hence its exact output) depends on the thread count.
             torch.set_num_threads(int(os.environ.get("OMNI_REASON_HOST_THREADS", "4")))
             try:
-                payload[0] = self.build_batch(prompt, sources, references, height, width, frames, windows)
+                payload[0] = self.build_batch(prompt, sources, references, height, width, frames, windows, gemma_out)
             finally:
                 torch.set_num_threads(threads)
         dist.broadcast_object_list(payload, src=0, group=group)
@@ -343,7 +454,7 @@ class NeuronOmniReasonPipeline(nn.Module):
                 context_mask = batch.context_mask.to(dt).to(dev)
         return rope, struct, self_mask, (context, context_mask)
 
-    def denoise(self, batch, steps, cfg_scale, seed):
+    def denoise(self, batch, steps, cfg_scale, seed, optimization="reuse"):
         """Reference sampler: fp32 Euler state, CFG in velocity space, conditions restored each step.
 
         The state stays on the device; the CFG combine + Euler step + condition restore is one
@@ -377,12 +488,26 @@ class NeuronOmniReasonPipeline(nn.Module):
         update = self._get_update()
         tf = self.transformer
         sig_dev = [sig[i:i + 1].clone().to(dev) for i in range(steps + 1)]   # uploaded once
+        fast = None
+        if optimization == "fast" and use_cfg:
+            fast = self._prefix_plan(batch, rope, struct)
         step_s, previous, t0 = [], None, time.perf_counter()
+        kv = None
         for i in range(steps):
             xin, ts = self._prep(x, dm_dev, sig_dev[i])
             with torch.inference_mode():
                 v_c = tf(xin, ts, rope, struct, self_mask, *context)
-                v_u = tf(xin, ts, rope, struct, self_mask, None, None) if use_cfg else v_c
+                if not use_cfg:
+                    v_u = v_c
+                elif fast is None:
+                    v_u = tf(xin, ts, rope, struct, self_mask, None, None)
+                elif kv is None:
+                    # step 0: full-length unconditioned pass that records every block's prefix K/V
+                    v_u, k_pre, v_pre = fast["capture"](xin, ts, rope, struct, self_mask, fast["P"])
+                    kv = (k_pre, v_pre)
+                else:
+                    xt, tt = fast["slice"](xin, ts)
+                    v_u = fast["pad"](fast["cached"](xt, tt, fast["rope_t"], fast["struct_t"], *kv))
             x = update(x, v_c, v_u, cond, keep, sig_dev[i], sig_dev[i + 1], cfg_scale if use_cfg else 1.0)
             if previous is not None:
                 # At most two steps in flight: bounds the Lite runtime's execution queue.
@@ -393,6 +518,51 @@ class NeuronOmniReasonPipeline(nn.Module):
         x = x.cpu()
         step_s.append(time.perf_counter() - t0)
         return x, step_s
+
+    def _prefix_plan(self, batch, rope, struct):
+        """Prefix reuse (``optimization="fast"``): the unconditioned pass keeps the clean condition
+        prefix's per-block K/V from step 0 and afterwards runs only the target rows.
+
+        Valid because condition rows never attend target keys and carry timestep 0, and the
+        unconditioned pass has no text: their K/V are the same at every step. Target rows attend
+        every key, so the cached pass needs no mask (two-part attention). Not bit-identical to the
+        default path (different GEMM shapes); opt-in.
+        """
+        from vllm_neuron.envs import get_compile_backend_name
+
+        dm = batch.denoise_mask[0].cpu()
+        tgt = dm.nonzero().flatten()
+        P, T = int(tgt[0]), dm.shape[0]
+        if P == 0 or not torch.equal(tgt, torch.arange(P, T)):
+            raise ValueError("prefix reuse needs a clean prefix followed by a contiguous target")
+        rows = batch.attention_mask[0, 0]
+        if rows[:P, P:].any() or not rows[P:].all():
+            raise ValueError("prefix reuse needs condition rows isolated from the target and target rows attending all keys")
+        key = (P, T)
+        cache = self.__dict__.setdefault("_prefix_graphs", {})
+        if key not in cache:
+            backend = get_compile_backend_name()
+            opts = lambda n: {"model_name": f"omni_reason_{n}", "compiler_args": TRANSFORMER_COMPILER_ARGS}
+            tf = self.transformer
+            cache[key] = dict(
+                capture=torch.compile(tf.forward_uncond_capture, backend=backend, fullgraph=True, dynamic=False,
+                                      options=opts("uncond_capture")),
+                cached=torch.compile(tf.forward_uncond_cached, backend=backend, fullgraph=True, dynamic=False,
+                                     options=opts("uncond_cached")),
+                slice=torch.compile(lambda x, t, p=P: (x[:, p:].contiguous(), t[:, p:].contiguous()), backend=backend,
+                                    fullgraph=True, dynamic=False, options=opts("prefix_slice")),
+                pad=torch.compile(lambda v, p=P: torch.nn.functional.pad(v, (0, 0, p, 0)), backend=backend,
+                                  fullgraph=True, dynamic=False, options=opts("prefix_pad")),
+            )
+        g = dict(cache[key])
+        g["P"] = P
+        # target-row slices of the per-request constants, prepared on the host and uploaded once
+        tf = self.transformer
+        cos, sin = rope_tables(batch.positions, tf.heads, tf.head_dim, torch.float32)
+        g["rope_t"] = tuple(t[:, :, P:].contiguous().to(self.dtype).to(self.device) for t in (cos, sin))
+        g["struct_t"] = tuple(t[:, P:].contiguous().to(self.device) for t in
+                              (batch.roles, batch.role_position_ids, batch.alignments, batch.modality_ids))
+        return g
 
     @staticmethod
     def _update_fn(x, v_c, v_u, cond, keep, s_i, s_n, cfg: float):
@@ -553,7 +723,7 @@ class NeuronOmniReasonPipeline(nn.Module):
             logger.info("[OmniReason] sampling parity %s", res)
             return [DiffusionOutput(output={"sampling_parity": res})]
         t0 = time.perf_counter()
-        x, step_s = self.denoise(batch, steps, cfg, seed)
+        x, step_s = self.denoise(batch, steps, cfg, seed, extra.get("optimization", self.optimization))
         denoise_s = time.perf_counter() - t0
         latent = target_latent(x, batch.segment_boundaries, *shape)
         dump = os.environ.get("OMNI_REASON_DUMP_LATENT")
@@ -572,7 +742,10 @@ class NeuronOmniReasonPipeline(nn.Module):
             torch.set_num_threads(int(os.environ.get("OMNI_REASON_DECODE_THREADS", "6")))   # reference default
             try:
                 with torch.inference_mode():
-                    video = self._host_vae().decode(latent.to(torch.bfloat16)).float()
+                    if self.video_vae == "neuron":
+                        video = self._neuron_vae().decode(self._host_vae(), latent)
+                    else:
+                        video = self._host_vae().decode(latent.to(torch.bfloat16)).float()
             finally:
                 torch.set_num_threads(threads)
         else:

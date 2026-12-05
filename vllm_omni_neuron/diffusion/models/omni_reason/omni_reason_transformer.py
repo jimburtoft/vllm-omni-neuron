@@ -114,7 +114,13 @@ class OmniReasonAttnProcessor(LTX2AudioVideoAttnProcessor):
     """
 
     def __call__(self, attn, hidden_states, encoder_hidden_states=None, attention_mask=None,
-                 query_rotary_emb=None, key_rotary_emb=None):
+                 query_rotary_emb=None, key_rotary_emb=None, prefix=None):
+        """``prefix`` (video self-attention of the unconditioned pass, prefix reuse):
+        ``("capture", P)`` also returns this rank's K/V of the first P tokens;
+        ``("cached", (k, v))`` attends the query rows (the target) to cat(cached prefix K/V,
+        own K/V) with no mask -- every target row attends every key."""
+        if prefix is not None:
+            return self._prefix_call(attn, hidden_states, query_rotary_emb, attention_mask, prefix)
         is_self = encoder_hidden_states is None
         gate_logits = attn.to_gate_logits(hidden_states)
         if is_self:
@@ -142,6 +148,54 @@ class OmniReasonAttnProcessor(LTX2AudioVideoAttnProcessor):
         if isinstance(out, tuple):
             out = out[0]
         return attn.to_out[1](out)
+
+
+def _two_part_attention(q, k_pre, v_pre, k, v, scale):
+    """softmax(q [k_pre; k]^T) [v_pre; v] as two unmasked parts merged by log-sum-exp (fp32 stats).
+
+    All [B, S, H, D]. Avoids a per-block K/V concatenation; measured on trn2 (Task 016) the cat +
+    masked non-square SDPA cost more than the work prefix reuse saves.
+    """
+    q, k_pre, v_pre, k, v = (t.transpose(1, 2) for t in (q, k_pre, v_pre, k, v))   # [B, H, S, D]
+    s1 = (q @ k_pre.transpose(-1, -2)).float() * scale
+    s2 = (q @ k.transpose(-1, -2)).float() * scale
+    m = torch.maximum(s1.amax(-1, keepdim=True), s2.amax(-1, keepdim=True))
+    e1, e2 = torch.exp(s1 - m), torch.exp(s2 - m)
+    den = e1.sum(-1, keepdim=True) + e2.sum(-1, keepdim=True)
+    o = ((e1.to(v.dtype) @ v_pre).float() + (e2.to(v.dtype) @ v).float()) / den
+    return o.to(v.dtype).transpose(1, 2)                                              # [B, S, H, D]
+
+
+def _prefix_call(self, attn, hidden_states, query_rotary_emb, attention_mask, prefix):
+    mode, arg = prefix
+    gate_logits = attn.to_gate_logits(hidden_states)
+    query, key, value = self._project_qkv(attn=attn, hidden_states=hidden_states,
+                                          encoder_hidden_states=hidden_states, is_self_attention=True)
+    query = attn.norm_q(query).to(dtype=value.dtype)
+    key = attn.norm_k(key).to(dtype=value.dtype)
+    rope = self._slice_rope_for_tp(query_rotary_emb, attn)
+    query = apply_split_rotary_emb(query, rope, head_dim=attn.head_dim).to(dtype=value.dtype)
+    key = apply_split_rotary_emb(key, rope, head_dim=attn.head_dim).to(dtype=value.dtype)
+    query, key, value = (t.unflatten(2, (attn.heads, attn.head_dim)) for t in (query, key, value))
+    kv = None
+    if mode == "capture":
+        meta = AttentionMetadata(attn_mask=attention_mask["mask"], extra={"kv_bounds": attention_mask["kv_bounds"]})
+        out = attn.attn(query, key, value, meta)
+        kv = (key[:, :arg].contiguous(), value[:, :arg].contiguous())
+    else:
+        k_pre, v_pre = arg
+        out = _two_part_attention(query, k_pre, v_pre, key, value, attn.attn.softmax_scale
+                                  if hasattr(attn.attn, "softmax_scale") else attn.head_dim ** -0.5)
+    gates = 2.0 * torch.sigmoid(gate_logits)
+    out = (out * gates.unsqueeze(-1).to(out.dtype)).flatten(2, 3).to(query.dtype)
+    out = attn.to_out[0](out)
+    if isinstance(out, tuple):
+        out = out[0]
+    out = attn.to_out[1](out)
+    return (out, kv) if mode == "capture" else out
+
+
+OmniReasonAttnProcessor._prefix_call = _prefix_call
 
 
 class OmniReasonBlock(nn.Module):
@@ -189,6 +243,20 @@ class OmniReasonBlock(nn.Module):
             x = x + gate * self.attn2(self._mod(x, scale, shift), encoder_hidden_states=ctx)
         shift, scale, gate = (sst[i] + ada[i] for i in range(3, 6))
         return x + gate * self.ff(self._mod(x, scale, shift))
+
+    def forward_prefix(self, x, ada, rope, self_mask, prefix):
+        """Unconditioned pass with prefix reuse (no cross-attention). ``prefix`` as in
+        ``OmniReasonAttnProcessor``; returns (x, kv) for "capture", x for "cached"."""
+        sst = self.scale_shift_table
+        shift, scale, gate = (sst[i] + ada[i] for i in range(0, 3))
+        out = self.attn1.processor(self.attn1, self._mod(x, scale, shift), None, self_mask, rope, None, prefix=prefix)
+        kv = None
+        if prefix[0] == "capture":
+            out, kv = out
+        x = x + gate * out
+        shift, scale, gate = (sst[i] + ada[i] for i in range(3, 6))
+        x = x + gate * self.ff(self._mod(x, scale, shift))
+        return (x, kv) if kv is not None else x
 
 
 class OmniReasonTransformer3DModel(nn.Module):
@@ -261,6 +329,37 @@ class OmniReasonTransformer3DModel(nn.Module):
         shift, scale = (self.scale_shift_table[None, None] + t_emb[:, :, None]).unbind(2)
         x = self.norm_out(x) * (1 + scale) + shift
         return self.proj_out(x)
+
+    def forward_uncond_capture(self, tokens, timesteps, rope, structural_ids, self_mask, n_prefix: int):
+        """Full-length unconditioned pass that also returns every block's prefix K/V (this rank's heads)."""
+        x = self.patchify_proj(tokens)
+        if structural_ids is not None:
+            x = x + self.structural_embedding(*structural_ids).to(x.dtype)
+        ada, t_emb = self.adaln(timesteps)
+        b, t, _ = ada.shape
+        ada = ada.view(b, t, 9, self.dim).permute(2, 0, 1, 3).contiguous()
+        ks, vs = [], []
+        for block in self.blocks:
+            x, (k, v) = block.forward_prefix(x, ada, rope, self_mask, ("capture", n_prefix))
+            ks.append(k)
+            vs.append(v)
+        shift, scale = (self.scale_shift_table[None, None] + t_emb[:, :, None]).unbind(2)
+        return self.proj_out(self.norm_out(x) * (1 + scale) + shift), torch.stack(ks), torch.stack(vs)
+
+    def forward_uncond_cached(self, tokens_t, timesteps_t, rope_t, structural_ids_t, k_pre, v_pre):
+        """Unconditioned pass over the target rows only, attending the cached prefix K/V.
+
+        All inputs are already sliced to the target rows; k_pre/v_pre are (layers, B, P, H, D)."""
+        x = self.patchify_proj(tokens_t)
+        if structural_ids_t is not None:
+            x = x + self.structural_embedding(*structural_ids_t).to(x.dtype)
+        ada, t_emb = self.adaln(timesteps_t)
+        b, t, _ = ada.shape
+        ada = ada.view(b, t, 9, self.dim).permute(2, 0, 1, 3).contiguous()
+        for i, block in enumerate(self.blocks):
+            x = block.forward_prefix(x, ada, rope_t, None, ("cached", (k_pre[i], v_pre[i])))
+        shift, scale = (self.scale_shift_table[None, None] + t_emb[:, :, None]).unbind(2)
+        return self.proj_out(self.norm_out(x) * (1 + scale) + shift)
 
     # ---------------------------------------------------------------- weights
     @staticmethod
