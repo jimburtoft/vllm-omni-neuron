@@ -35,10 +35,12 @@ class NeuronGemma:
         self.gte = gte
         tp = get_tensor_model_parallel_world_size()
         rank = get_tensor_model_parallel_rank() if tp > 1 else 0
+        prev = torch.get_default_dtype()
+        # Build the parameters in the weight dtype: load_state_dict keeps the parameter dtype, so an
+        # fp32 build would hold fp32 weights (2x the HBM: measured +13.8 GB per core instead of ~6.5).
+        torch.set_default_dtype(dtype)
         self.model = gte.Gemma3TextEncoderTP(tp=tp, tp_group=None,
                                              all_reduce=lambda x, g: tensor_model_parallel_all_reduce(x)).eval()
-        prev = torch.get_default_dtype()
-        torch.set_default_dtype(dtype)
         orig = gte._weight_files
 
         def weight_files(root):
