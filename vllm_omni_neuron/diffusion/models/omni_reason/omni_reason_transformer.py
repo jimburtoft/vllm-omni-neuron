@@ -179,9 +179,13 @@ def _prefix_call(self, attn, hidden_states, query_rotary_emb, attention_mask, pr
     query, key, value = (t.unflatten(2, (attn.heads, attn.head_dim)) for t in (query, key, value))
     kv = None
     if mode == "capture":
-        meta = AttentionMetadata(attn_mask=attention_mask["mask"], extra={"kv_bounds": attention_mask["kv_bounds"]})
-        out = attn.attn(query, key, value, meta)
         kv = (key[:, :arg].contiguous(), value[:, :arg].contiguous())
+        # The capture graph (step 0 only) runs the masked attention through SDPA, not the bounded
+        # attention_cte kernel. Measured on trn2 / SDK 2.34 (Lite): when a graph calls the bounded
+        # kernel AND also returns slices of the kernel's K/V inputs, the block output is wrong
+        # (rel 0.87 vs CPU fp32; the same graph without the extra outputs, or with SDPA, is rel 0.006).
+        meta = AttentionMetadata(attn_mask=attention_mask["mask"], extra={})
+        out = attn.attn(query, key, value, meta)
     else:
         k_pre, v_pre = arg
         out = _two_part_attention(query, k_pre, v_pre, key, value, attn.attn.softmax_scale
