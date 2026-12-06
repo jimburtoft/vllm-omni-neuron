@@ -4,7 +4,7 @@ myst:
     description: "Model card for Omni-Reason-1 on AWS Trainium with the vLLM Omni Neuron plugin: video-to-video with source and reference conditioning, masked self-attention through attention_cte key bounds, TP4 on one Trainium2 chip, OpenAI /v1/videos serving."
     keywords: "Omni-Reason, Omni-Reason-1, LTX-2.3, video-to-video, TV2V, RV2V, diffusion, vLLM Omni, Neuron, Trainium, trn2"
     content_type: "model-card"
-    date-modified: "2026-12-05"
+    date-modified: "2026-12-06"
 ---
 
 # Omni-Reason-1 Model Card
@@ -47,10 +47,11 @@ hf download Omni-Reason/Omni-Reason-1 --revision ad7ecffded453e2d09ede20fa0dc013
 | TV2V (instruction + source video) | ✅ | `/v1/videos` `input_references` upload, or `multi_modal_data["video"]` offline |
 | RV2V (+ reference images / videos) | ✅ | `input_references` uploads; `extra_params={"num_sources": N}` marks the first N videos as sources |
 | Shipped buckets 1008 / 2704 / 3696 tokens | ✅ | One DiT graph per bucket and per CFG branch |
-| Tensor parallelism | ✅ | TP4 on one Trainium2 chip (4 NeuronCores, LNC=2) |
-| CFG | ✅ | Sequential (conditioned + unconditioned pass each step) |
-| CFG parallelism, context parallelism | ❌ | Not ported (the repository's own runner has both) |
-| Prefix reuse (`--optimization fast`) | ❌ | Not ported to this pipeline yet |
+| Tensor parallelism | ✅ | TP4 per Trainium2 chip (4 NeuronCores, LNC=2) |
+| CFG | ✅ | Sequential on one chip; CFG-parallel on two chips (`cfg_parallel_size: 2`) |
+| Context parallelism | ❌ | Not ported (the repository's own runner has it for 4-16 chips) |
+| Prefix reuse (`optimization: fast`) | ✅ opt-in | See Performance |
+| Neuron text encoder and VAE | ✅ | Default; `text_device: host`, `video_vae: host` for the reference host path |
 
 ## Attention
 
@@ -93,21 +94,34 @@ Component checks (random weights): port vs the reference `VideoDiT` on the host 
 
 ## Performance
 
-Release weights, trn2.3xlarge (one chip), TP4, bf16, 50 steps, CFG 1.5, 256x448, warm server
-(the first request at each bucket compiles it, about 1.5-2 min):
+Release weights, bf16, 50 steps, CFG 1.5, 256x448, warm server (repeats bit-identical). The default
+stage config (`omni_reason_stage.yaml`) runs everything on Neuron: the DiT (TP4), Gemma-3 (TP4 on the same
+cores), and the video VAE (encode on the last rank, decode on rank 0); still-image references encode on the host.
 
-| Request | Tokens | DiT sampling | `/v1/videos/sync` end to end | Authors' PyTorch Native sampling path, same chip, warm |
+| Request | Tokens | 1 chip (trn2.3xlarge) end to end | of which DiT sampling | 2 chips, CFG-parallel (`omni_reason_stage_cfg2.yaml`) |
 |---|---|---|---|---|
-| robot, 25 frames | 1,008 | 12.3 s | 19.5 s | 11.95 s (published receipt: 12.06 s) |
-| colorization + reference, 49 frames | 2,704 | 27.9 s | 46.0 s | 31.5 s |
-| robot, 97 frames | 3,696 | 38.8 s | 75.8 s | 45.9 s |
+| robot, 25 frames | 1,008 | **12.9 s** | 12.3 s | **8.2 s** |
+| colorization + reference image, 49 frames | 2,704 | **30.9 s** | 28.1 s | **19.7 s** |
+| robot, 97 frames | 3,696 | **42.6 s** | 38.8 s | **26.8 s** |
 
-The last column is the authors' sampling path (`neuron/runner.py`: same model build, TP plan and
-compiled blocks) timed warm on the same SDK; the published receipt has a warm value only for robot-25
-(its 49- and 97-frame rows include first-request compilation).
+For reference, the authors' own Trainium runner on the same chip: sampling 12.06 / 31.5 / 45.9 s; end to end 18.7 s
+(robot, 25 frames, published receipt). The host-VAE / host-text configuration of this pipeline: 19.8 / 47.4 / 78.6 s.
 
-End to end includes the host Gemma-3 text encode (8 s on a cache miss; four instructions are cached),
-the host VAE encode of the inputs and the host VAE decode (2.5 s / 8 s / 18 s).
+Startup: model load ~1.5 min, then the warm-up compiles the configured request shapes (~6-7 min for the three
+shipped buckets; `warmup: ""` skips it, and then the first request of each shape compiles instead, ~2 min). The
+Neuron compile cache makes later starts faster.
+
+Opt-in levers (not default):
+
+| `model_config` | Effect (1 chip) | Accuracy vs the authors' answers |
+|---|---|---|
+| `optimization: fast` (prefix reuse of the clean condition K/V in the unconditioned pass) | sampling -14 / -20 / -11 % | 49/97 frames unchanged; robot-25 drifts (30 dB) |
+| `ffn: nki_fp8` (plugin hf_ffn kernel, fp8 weights) | sampling -14 / -6 / -5 % | -1.2 to -1.9 dB |
+| `ffn: nki` (bf16 hf_ffn kernel) | -6 / +9 / +2 % | unchanged |
+
+The 25-frame robot example is unusually sensitive: a 0.2-0.4 % difference in the text context (for example the
+Neuron Gemma vs the host Gemma) moves its final latent by up to 14 % (still a correct answer, 32-38 dB); the
+49/97-frame examples move by under 2 %.
 
 ## Sending inputs
 

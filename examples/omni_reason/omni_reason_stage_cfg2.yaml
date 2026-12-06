@@ -1,0 +1,17 @@
+# Omni-Reason-1 on two Trainium2 chips (trn2.48xlarge or 2 chips of a larger host): TP4 per chip, CFG-parallel across the two.
+stages:
+  - stage_id: 0
+    max_num_seqs: 1
+    runtime:
+      devices: "0-7"
+    engine_args:
+      model_class_name: OmniReasonPipeline
+      dtype: bfloat16
+      parallel_config:
+        tensor_parallel_size: 4
+        cfg_parallel_size: 2
+      model_config:
+        video_vae: neuron
+        text_device: neuron
+        optimization: reuse
+        warmup: "[[25,0,0],[49,0,1],[97,0,0]]"
