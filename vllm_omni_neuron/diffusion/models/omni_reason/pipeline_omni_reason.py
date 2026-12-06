@@ -455,7 +455,9 @@ class NeuronOmniReasonPipeline(nn.Module):
         Gemma-3-12B and the VAE in every TP rank would need ~4x their host memory. The packed batch
         is small (latent tokens, positions, mask, text context), so it travels over the CPU group.
         """
+        t_g = time.perf_counter()
         gemma_out = self._neuron_text(prompt)
+        t_g = time.perf_counter() - t_g
         if not dist.is_initialized() or dist.get_world_size() == 1:
             return self.build_batch(prompt, sources, references, height, width, frames, windows, gemma_out)
         from vllm_omni.diffusion.distributed.parallel_state import get_world_group
@@ -490,7 +492,10 @@ class NeuronOmniReasonPipeline(nn.Module):
                 wrap = lambda items: [{"omni_reason_latent": next(it)[0]} if not self._is_latent(x) else x for x in items]
                 refs, srcs = wrap(r_), wrap(s_)
                 payload[0] = self.build_batch(p_, srcs, refs, h_, w_, f_, win_, g_)
+        t_b = time.perf_counter()
         dist.broadcast_object_list(payload, src=0, group=group)
+        if dist.get_rank() == 0:
+            logger.info("[OmniReason] prepare stages: neuron text %.2fs, batch broadcast %.2fs", t_g, time.perf_counter() - t_b)
         return payload[0]
 
     @staticmethod
