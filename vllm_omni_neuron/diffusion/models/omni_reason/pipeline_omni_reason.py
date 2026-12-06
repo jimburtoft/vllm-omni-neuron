@@ -303,11 +303,15 @@ class NeuronOmniReasonPipeline(nn.Module):
             self.pipe = pipe
 
         def encode(self, video):
+            order = self.pipe.__dict__.setdefault("_enc_order", [])
             if video.shape[2] == 1:
                 # A still image: the host VAE encodes one frame in ~0.1 s (the Neuron piecewise encoder
                 # takes ~2.6 s at one frame: its 512-ch residual graphs are sized for clips) and is the
                 # reference path.
-                return self.pipe._host_vae().encode(video)
+                lat = self.pipe._host_vae().encode(video)
+                order.append(("host", lat))
+                return lat
+            order.append(("neuron", None))
             q = self.pipe.__dict__.setdefault("_enc_queue", [])
             q.append(video.detach().cpu().contiguous())
             b, _, f, h, w = video.shape
@@ -516,8 +520,15 @@ class NeuronOmniReasonPipeline(nn.Module):
             if dist.get_rank() == 0:
                 # Pass 2: pack with the real latents (pre-encoded latents bypass the VAE).
                 p_, s_, r_, h_, w_, f_, win_, g_ = self._defer_pack
+                # media order of pass 1 (references, then sources): host-encoded latents kept, Neuron ones from the last rank
                 it = iter(lats)
-                wrap = lambda items: [{"omni_reason_latent": next(it)[0]} if not self._is_latent(x) else x for x in items]
+                order = iter(self.__dict__.pop("_enc_order", []))
+
+                def next_latent():
+                    kind, lat = next(order)
+                    return (lat if kind == "host" else next(it))[0]
+
+                wrap = lambda items: [{"omni_reason_latent": next_latent()} if not self._is_latent(x) else x for x in items]
                 refs, srcs = wrap(r_), wrap(s_)
                 payload[0] = self.build_batch(p_, srcs, refs, h_, w_, f_, win_, g_)
         t_b = time.perf_counter()
