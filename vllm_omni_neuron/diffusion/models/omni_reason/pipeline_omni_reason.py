@@ -306,17 +306,29 @@ class NeuronOmniReasonPipeline(nn.Module):
 
     def _encode_on_last_rank(self, group):
         """Collective: rank 0's queued clips -> Neuron encoder on the last rank -> latents on rank 0."""
+        # Clips travel as bf16 tensors point-to-point (rank 0 -> last rank), latents back; only the
+        # shapes go through the pickled object broadcast (a 97-frame fp32 clip is 133 MB pickled).
         world = dist.get_world_size()
-        last = world - 1
-        clips = [self.__dict__.pop("_enc_queue", [])] if dist.get_rank() == 0 else [None]
-        dist.broadcast_object_list(clips, src=0, group=group)
-        clips = clips[0]
-        lats = [None]
-        if dist.get_rank() == last and clips:
-            lats = [[self._neuron_vae().encode(c) for c in clips]]
-        if clips:
-            dist.broadcast_object_list(lats, src=last, group=group)
-        return lats[0] if clips else []
+        last, rank = world - 1, dist.get_rank()
+        q = self.__dict__.pop("_enc_queue", []) if rank == 0 else []
+        shapes = [[tuple(c.shape) for c in q]] if rank == 0 else [None]
+        dist.broadcast_object_list(shapes, src=0, group=group)
+        shapes = shapes[0]
+        lats = []
+        for i, shp in enumerate(shapes):
+            if rank == 0:
+                dist.send(q[i].to(torch.bfloat16).contiguous(), dst=last, group=group)
+            if rank == last:
+                clip = torch.empty(shp, dtype=torch.bfloat16)
+                dist.recv(clip, src=0, group=group)
+                lat = self._neuron_vae().encode(clip).contiguous()
+                dist.send(lat, dst=0, group=group)
+            if rank == 0:
+                b, _, f, h, w = shp
+                lat = torch.empty(b, 128, (f - 1) // 8 + 1, h // 32, w // 32)
+                dist.recv(lat, src=last, group=group)
+                lats.append(lat)
+        return lats
 
     def _encode_media(self, items, frames, start, height, width):
         from omni_reason._vendor.reason.data.encode import encode_media
