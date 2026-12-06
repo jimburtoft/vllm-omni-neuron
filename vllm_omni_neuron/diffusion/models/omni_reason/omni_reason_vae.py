@@ -123,18 +123,20 @@ class NeuronVAE:
                                                                  "compiler_args": VAE_COMPILER_ARGS})
         band, halo = self.HEAD_BAND, 2
 
+        dev = self.device
+
         def run(x):
+            # x is the host clip (bands are sliced on the host: Lite takes contiguous tensors only)
             f = x.shape[2]
             if f <= band:
-                return compiled(x)
+                return compiled(x.contiguous().to(dev))
             outs = []
             for lo in range(0, f, band):
                 hi = min(f, lo + band)
                 a = max(0, lo - halo)
-                y = compiled(x[:, :, a:hi].contiguous())
+                y = compiled(x[:, :, a:hi].contiguous().to(dev)).cpu()
                 outs.append(y[:, :, lo - a:])
-                _ = y.flatten()[0].cpu()           # bound the Lite queue
-            return torch.cat(outs, dim=2)
+            return torch.cat(outs, dim=2).contiguous().to(dev)
 
         return run
 
@@ -143,7 +145,7 @@ class NeuronVAE:
         """(B,3,F,H,W) [-1,1] host -> (B,128,F',H',W') normalized latent, fp32 host (== VideoVAE.encode)."""
         # The plugin's encoder takes the model dtype (its head conv runs fp32 internally and
         # returns the input dtype), as NeuronImageEncoder does.
-        x = video.to(self.dtype).contiguous().to(self.device)
+        x = video.to(self.dtype).contiguous()               # host; the head uploads its bands
         return self._encoder()(x).cpu().float()
 
     def _decode_tile(self, lat: torch.Tensor, *_args, **_kw) -> torch.Tensor:
