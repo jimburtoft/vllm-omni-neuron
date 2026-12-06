@@ -190,34 +190,28 @@ class NeuronOmniReasonPipeline(nn.Module):
     def run_warmup(self):
         """Compile every graph of the configured request shapes before serving.
 
-        Synthetic latents (random, right shape) and a fixed instruction run through the real
-        path: Neuron Gemma, packing, the conditioned / unconditioned DiT graphs (and the prefix
-        reuse graphs when optimization="fast"), the update graph and the Neuron VAE encode +
-        decode, with 2 sampling steps. Every rank runs it (collectives)."""
+        Runs the real request path (all ranks, collectives): host clip loading is replaced by
+        synthetic clips of the real shape, so the Neuron VAE encode (on the last rank), Neuron Gemma,
+        packing, the DiT graphs (and the prefix-reuse graphs when optimization="fast"), the update
+        graph and the Neuron VAE decode (rank 0) all compile; 2 sampling steps."""
         import json as _json
 
         shapes = self.WARMUP_DEFAULT if self.warmup in ("default", "1", True, "true") else [
             tuple(x) for x in (_json.loads(self.warmup) if isinstance(self.warmup, str) else self.warmup)]
         t_all = time.perf_counter()
-        g = torch.Generator().manual_seed(0)
         h, w = DEFAULT_HEIGHT, DEFAULT_WIDTH
         for frames, n_vid, n_img in shapes:
             t0 = time.perf_counter()
-            lf = (frames - 1) // 8 + 1
-            src = [{"omni_reason_latent": torch.randn(128, lf, h // 32, w // 32, generator=g)}]
-            refs = [{"omni_reason_latent": torch.randn(128, lf, h // 32, w // 32, generator=g)} for _ in range(n_vid)]
-            refs += [{"omni_reason_latent": torch.randn(128, 1, h // 32, w // 32, generator=g)} for _ in range(n_img)]
+            src = [{"omni_reason_warmup_clip": (frames, h, w)}]
+            refs = [{"omni_reason_warmup_clip": (frames, h, w)} for _ in range(n_vid)]
+            refs += [{"omni_reason_warmup_clip": (1, h, w)} for _ in range(n_img)]
             batch, shape = self._build_batch_rank0("warm-up", src, refs, h, w, frames, {})
             for opt in ("reuse", "fast") if self.optimization == "fast" else ("reuse",):
                 x, _ = self.denoise(batch, 2, DEFAULT_CFG, 0, opt)
             if self.vae_mode != "none" and self.video_vae == "neuron" and self.is_output_rank:
                 from omni_reason._vendor.reason.inference.pipeline import target_latent
 
-                lat = target_latent(x, batch.segment_boundaries, *shape)
-                self._neuron_vae().decode(self._host_vae(), lat)
-                self._neuron_vae().encode(torch.zeros(1, 3, frames, h, w))
-                if n_img:
-                    self._neuron_vae().encode(torch.zeros(1, 3, 1, h, w))
+                self._neuron_vae().decode(self._host_vae(), target_latent(x, batch.segment_boundaries, *shape))
             logger.info("[OmniReason] warm-up %s (tokens %d): %.1fs", (frames, n_vid, n_img), batch.tokens.shape[1],
                         time.perf_counter() - t0)
         self._text_cache.pop("warm-up", None)
@@ -333,6 +327,11 @@ class NeuronOmniReasonPipeline(nn.Module):
                 item = torch.as_tensor(item["omni_reason_latent"])
             if hasattr(item, "shape") and len(item.shape) == 4 and item.shape[0] == 128:
                 out.append(torch.as_tensor(item).float())     # pre-encoded latent (C, F, h, w)
+                continue
+            if isinstance(item, dict) and "omni_reason_warmup_clip" in item:
+                f_, h_, w_ = item["omni_reason_warmup_clip"]
+                with torch.inference_mode():
+                    out.append(self._vae_for_encode().encode(torch.zeros(1, 3, f_, h_, w_)).squeeze(0))
                 continue
             if self.vae_mode == "none":
                 raise ValueError(f"vae=none needs pre-encoded latents, got {type(item).__name__}")
