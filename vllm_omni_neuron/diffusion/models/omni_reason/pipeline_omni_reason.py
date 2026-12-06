@@ -286,11 +286,43 @@ class NeuronOmniReasonPipeline(nn.Module):
         return self._nvae
 
     def _vae_for_encode(self):
-        """An object with ``encode(video)`` for the reference ``encode_media``: the Neuron encoder
-        (rank 0 only; the caller runs on rank 0) or the host VAE."""
+        """An object with ``encode(video)`` for the reference ``encode_media`` (called on rank 0).
+
+        With the Neuron VAE and >1 rank, the encode runs on the LAST rank's core (rank 0's core also
+        holds the decoder's activations): rank 0 queues the clips here and ``_encode_on_last_rank``
+        encodes them collectively. A placeholder latent is returned now and replaced afterwards."""
         if self.video_vae == "neuron" and self.is_output_rank:
+            if dist.is_initialized() and dist.get_world_size() > 1:
+                return self._DeferredEncoder(self)
             return self._neuron_vae()
         return self._host_vae()
+
+    class _DeferredEncoder:
+        def __init__(self, pipe):
+            self.pipe = pipe
+
+        def encode(self, video):
+            q = self.pipe.__dict__.setdefault("_enc_queue", [])
+            q.append(video.detach().cpu().contiguous())
+            b, _, f, h, w = video.shape
+            ph = torch.zeros(b, 128, (f - 1) // 8 + 1, h // 32, w // 32)
+            ph._omni_reason_slot = len(q) - 1
+            self.pipe.__dict__.setdefault("_enc_placeholders", []).append(ph)
+            return ph
+
+    def _encode_on_last_rank(self, group):
+        """Collective: rank 0's queued clips -> Neuron encoder on the last rank -> latents on rank 0."""
+        world = dist.get_world_size()
+        last = world - 1
+        clips = [self.__dict__.pop("_enc_queue", [])] if dist.get_rank() == 0 else [None]
+        dist.broadcast_object_list(clips, src=0, group=group)
+        clips = clips[0]
+        lats = [None]
+        if dist.get_rank() == last and clips:
+            lats = [[self._neuron_vae().encode(c) for c in clips]]
+        if clips:
+            dist.broadcast_object_list(lats, src=last, group=group)
+        return lats[0] if clips else []
 
     def _encode_media(self, items, frames, start, height, width):
         from omni_reason._vendor.reason.data.encode import encode_media
@@ -419,17 +451,39 @@ class NeuronOmniReasonPipeline(nn.Module):
 
         group = get_world_group().cpu_group
         payload = [None]
+        deferred = self.video_vae == "neuron"
         if dist.get_rank() == 0:
             threads = torch.get_num_threads()
             # 4 threads, as the reference conditioning process: the bf16 CPU text encoder's reduction
             # order (hence its exact output) depends on the thread count.
             torch.set_num_threads(int(os.environ.get("OMNI_REASON_HOST_THREADS", "4")))
             try:
-                payload[0] = self.build_batch(prompt, sources, references, height, width, frames, windows, gemma_out)
+                if deferred:
+                    # Pass 1: load + resize the clips (queued for the last rank), encode text.
+                    self._defer_pack = (prompt, sources, references, height, width, frames, windows, gemma_out)
+                    self.build_batch(prompt, sources, references, height, width, frames, windows, gemma_out)
+                    self.__dict__.pop("_enc_placeholders", None)
+                else:
+                    payload[0] = self.build_batch(prompt, sources, references, height, width, frames, windows, gemma_out)
             finally:
                 torch.set_num_threads(threads)
+        if deferred:
+            lats = self._encode_on_last_rank(group)
+            if dist.get_rank() == 0:
+                # Pass 2: pack with the real latents (pre-encoded latents bypass the VAE).
+                p_, s_, r_, h_, w_, f_, win_, g_ = self._defer_pack
+                it = iter(lats)
+                wrap = lambda items: [{"omni_reason_latent": next(it)[0]} if not self._is_latent(x) else x for x in items]
+                refs, srcs = wrap(r_), wrap(s_)
+                payload[0] = self.build_batch(p_, srcs, refs, h_, w_, f_, win_, g_)
         dist.broadcast_object_list(payload, src=0, group=group)
         return payload[0]
+
+    @staticmethod
+    def _is_latent(item):
+        if isinstance(item, dict) and "omni_reason_latent" in item:
+            return True
+        return hasattr(item, "shape") and len(item.shape) == 4 and item.shape[0] == 128
 
     # ------------------------------------------------------------------ sampling
     def _prepare_static(self, batch):
