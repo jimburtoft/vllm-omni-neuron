@@ -62,6 +62,21 @@ def ltx_format_vae(component_dir: str | Path, cache_dir: str | Path) -> str:
     return str(out)
 
 
+def _release_cached_blocks() -> None:
+    """Return the Lite caching allocator's free blocks to the runtime.
+
+    The VAE stages allocate large, shape-specific activations on rank 0's core (which also holds
+    a DiT shard and a Gemma shard). Freed blocks stay cached per size, so alternating 25/49/97-frame
+    requests grow the core until an allocation fails (measured 15.8 -> 23.3 GB of 24 GB). The VAE
+    runs once per request, so releasing after it costs nothing measurable."""
+    try:
+        from libtorch_neuronx_lite._compiler import empty_cache
+
+        empty_cache()
+    except Exception:  # noqa: BLE001 - best effort
+        pass
+
+
 class NeuronVAE:
     """Encoder / decoder pair on one NeuronCore (rank 0's), compiled per input shape on first use."""
 
@@ -211,7 +226,9 @@ class NeuronVAE:
         # The plugin's encoder takes the model dtype (its head conv runs fp32 internally and
         # returns the input dtype), as NeuronImageEncoder does.
         x = video.to(self.dtype).contiguous()               # host; the head uploads its bands
-        return self._encoder()(x).cpu().float()
+        out = self._encoder()(x).cpu().float()
+        _release_cached_blocks()
+        return out
 
     def _decode_tile(self, lat: torch.Tensor, *_args, **_kw) -> torch.Tensor:
         # The tiler passes a strided time slice; Lite takes only contiguous host tensors.
@@ -237,5 +254,6 @@ class NeuronVAE:
             chunks = [c.cpu() for c in dec.tiled_decode(latent.to(torch.bfloat16).contiguous(), tiling_config=cfg)]
         finally:
             dec.forward = orig
+        _release_cached_blocks()
         logger.info("[OmniReason] Neuron VAE decode %s: %.2fs", tuple(latent.shape), time.perf_counter() - t0)
         return torch.cat(chunks, dim=2).float()
