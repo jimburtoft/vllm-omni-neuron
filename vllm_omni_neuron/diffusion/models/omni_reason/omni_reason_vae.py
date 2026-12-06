@@ -100,6 +100,7 @@ class NeuronVAE:
             enc.conv_in.to(_HEAD_DTYPE)            # as the plugin's image encoder (host cast)
             run = PiecewiseEncoder(enc.to(self.device), get_compile_backend_name())
             run.head = self._banded_head(enc, get_compile_backend_name())
+            run.blocks = self._banded_downsamples(enc, run.blocks, get_compile_backend_name())
             self._enc = run
         return self._enc
 
@@ -139,6 +140,70 @@ class NeuronVAE:
             return torch.cat(outs, dim=2).contiguous().to(dev)
 
         return run
+
+    #: Input frames per band of a time-downsampling block (stride 2 in time). At 97 frames the
+    #: compress_all block at 512 channels (49 frames, 32x56) overflows the state buffer.
+    DOWN_BAND = 25
+
+    def _banded_downsamples(self, enc, blocks, backend):
+        """Replace time-downsampling SpaceToDepthDownsample pieces by frame-band runs (exact).
+
+        The block prepends one copy of frame 0 (causal pad) and then pairs frames (p1=2); its
+        3-tap causal conv reads 2 earlier frames. A band starting at input frame ``a`` (odd, so
+        pairs align with the padded sequence) is run on [a-3, hi) without the frame-0 pad: the 3
+        leading frames (1 to complete the first pair, 2 for the conv) are dropped from the output
+        as 2 output frames... computed below on the host to keep slicing exact."""
+        from vllm_omni_neuron.diffusion.models.ltx2.ltx2_neuron_vae import VAE_COMPILER_ARGS
+        from vllm_omni_neuron.diffusion.models.ltx2.ltx2_video_vae import SpaceToDepthDownsample
+
+        pieces = []
+        for b in enc.down_blocks:
+            rb = getattr(b, "res_blocks", None)
+            pieces += [b] if rb is None else list(rb)
+        assert len(pieces) == len(blocks)
+        out = []
+        dev = self.device
+        for mod, piece in zip(pieces, blocks):
+            if not (isinstance(mod, SpaceToDepthDownsample) and mod.stride[0] == 2):
+                out.append(piece)
+                continue
+
+            def body(s, m=mod):
+                # s already has its leading frames (pad or real history): run the block without its
+                # own frame-0 pad, then return.
+                p1, p2, p3 = m.stride
+                B, C, D, H, W = s.shape
+                x_in = s.reshape(B, C, D // p1, p1, H // p2, p2, W // p3, p3).permute(0, 1, 3, 5, 7, 2, 4, 6)
+                x_in = x_in.reshape(B, -1, m.group_size, D // p1, H // p2, W // p3).mean(dim=2)
+                x = m.conv(s, causal=True)
+                B2, C2, D2, H2, W2 = x.shape
+                x = x.reshape(B2, C2, D2 // p1, p1, H2 // p2, p2, W2 // p3, p3).permute(0, 1, 3, 5, 7, 2, 4, 6)
+                x = x.reshape(B2, C2 * p1 * p2 * p3, D2 // p1, H2 // p2, W2 // p3)
+                return (x + x_in).contiguous()
+
+            compiled = torch.compile(body, backend=backend, options={
+                "model_name": "omni_reason_vae_enc_down_t", "compiler_args": VAE_COMPILER_ARGS})
+            band = self.DOWN_BAND
+
+            def run(x, c=compiled, full=piece, band=band):
+                f = x.shape[2]
+                if f <= band:
+                    return full(x)
+                xh = x.cpu()
+                padded = torch.cat([xh[:, :, :1], xh], dim=2)          # the block's causal pad
+                n = padded.shape[2]                                      # even
+                step = band + (band % 2)                                 # even band of padded frames
+                outs = []
+                for lo in range(0, n, step):
+                    hi = min(n, lo + step)
+                    a = max(0, lo - 2)                                   # 2 frames of conv history
+                    # the conv's own causal pad repeats frame a; history frames replace it for a>0
+                    y = c(padded[:, :, a:hi].contiguous().to(dev)).cpu()
+                    outs.append(y[:, :, (lo - a) // 2:])
+                return torch.cat(outs, dim=2).contiguous().to(dev)
+
+            out.append(run)
+        return out
 
     @torch.no_grad()
     def encode(self, video: torch.Tensor) -> torch.Tensor:
