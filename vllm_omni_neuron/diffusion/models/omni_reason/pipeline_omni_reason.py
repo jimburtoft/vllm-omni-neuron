@@ -120,6 +120,8 @@ class NeuronOmniReasonPipeline(nn.Module):
         # Startup warm-up: a list of [frames, n_ref_video, n_ref_image] request shapes (or "default"
         # = the three shipped buckets) compiled at load so the first request does not compile.
         self.warmup = mc.pop("warmup", os.environ.get("OMNI_REASON_WARMUP", ""))
+        # DiT FeedForward: "torch" (vLLM parallel linears + GELU) | "nki" (the plugin's hf_ffn kernel) | "nki_fp8"
+        self.ffn = mc.pop("ffn", os.environ.get("OMNI_REASON_FFN", "torch"))
         cfg = OmniReasonTransformer3DModel.load_config(os.path.join(self.model_path, "transformer"))
         cfg.update({k: v for k, v in mc.items() if k in ("layers",)})
         self.transformer = OmniReasonTransformer3DModel(**cfg)
@@ -169,6 +171,8 @@ class NeuronOmniReasonPipeline(nn.Module):
     # ------------------------------------------------------------------ compile
     def compile_transformer(self, *args, **kwargs):
         install_omni_reason_attention(self.transformer)
+        if self.ffn in ("nki", "nki_fp8"):
+            self.transformer.install_fused_ffn(fp8=self.ffn == "nki_fp8")
         options = {**kwargs.pop("options", {}), "model_name": "omni_reason_transformer"}
         options["compiler_args"] = TRANSFORMER_COMPILER_ARGS
         kwargs.setdefault("fullgraph", True)

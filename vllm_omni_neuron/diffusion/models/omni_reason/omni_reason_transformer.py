@@ -246,7 +246,17 @@ class OmniReasonBlock(nn.Module):
             ctx = context * (1 + kv_scale) + kv_shift
             x = x + gate * self.attn2(self._mod(x, scale, shift), encoder_hidden_states=ctx)
         shift, scale, gate = (sst[i] + ada[i] for i in range(3, 6))
-        return x + gate * self.ff(self._mod(x, scale, shift))
+        return x + gate * self._ff(self._mod(x, scale, shift))
+
+    def _ff(self, x):
+        """FeedForward: the plugin's hf_ffn NKI kernel when installed (``install_fused_ffn``), else torch."""
+        packed = getattr(self, "_fused_ff", None)
+        if packed is not None:
+            from vllm_omni_neuron.diffusion.models.ltx2.ltx2_fused_ffn import feed_forward_eligible, fused_feed_forward
+
+            if feed_forward_eligible(x, packed):
+                return fused_feed_forward(x, packed)
+        return self.ff(x)
 
     def forward_prefix(self, x, ada, rope, self_mask, prefix):
         """Unconditioned pass with prefix reuse (no cross-attention). ``prefix`` as in
@@ -259,7 +269,7 @@ class OmniReasonBlock(nn.Module):
             out, kv = out
         x = x + gate * out
         shift, scale, gate = (sst[i] + ada[i] for i in range(3, 6))
-        x = x + gate * self.ff(self._mod(x, scale, shift))
+        x = x + gate * self._ff(self._mod(x, scale, shift))
         return (x, kv) if kv is not None else x
 
 
@@ -364,6 +374,25 @@ class OmniReasonTransformer3DModel(nn.Module):
             x = block.forward_prefix(x, ada, rope_t, None, ("cached", (k_pre[i], v_pre[i])))
         shift, scale = (self.scale_shift_table[None, None] + t_emb[:, :, None]).unbind(2)
         return self.proj_out(self.norm_out(x) * (1 + scale) + shift)
+
+    def install_fused_ffn(self, fp8: bool = False) -> int:
+        """Pack every block's FeedForward for the plugin's hf_ffn kernel (``ltx2_fused_ffn``).
+
+        Run eagerly after the weights are on the device. The module weights are kept (torch
+        fallback for inputs the kernel does not take)."""
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        from vllm_omni_neuron.diffusion.device import can_run_kernel
+        from vllm_omni_neuron.diffusion.models.ltx2.ltx2_fused_ffn import pack_feed_forward
+
+        param = next(self.parameters())
+        if not can_run_kernel(param):
+            return 0
+        tp = get_tensor_model_parallel_world_size()
+        for block in self.blocks:
+            block._fused_ff = pack_feed_forward(block.ff, tp, fp8=fp8).to(block.ff.net[0].proj.weight.device)
+        logger.info("[OmniReason] hf_ffn kernel on %d FeedForwards (tp=%d, fp8=%s)", len(self.blocks), tp, fp8)
+        return len(self.blocks)
 
     # ---------------------------------------------------------------- weights
     @staticmethod
