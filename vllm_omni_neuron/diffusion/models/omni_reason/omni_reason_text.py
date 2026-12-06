@@ -104,8 +104,10 @@ class NeuronGemma:
         if self._compiled is None:
             from vllm_neuron.envs import get_compile_backend_name
 
+            # dynamic=False: one graph per bucket; without it dynamo recompiles (and the first real
+            # request pays a 16 s compile after the warm-up) when only the token count changes.
             self._compiled = torch.compile(self.model, backend=get_compile_backend_name(), fullgraph=True,
-                                           options={"model_name": "omni_reason_gemma"})
+                                           dynamic=False, options={"model_name": "omni_reason_gemma"})
         return self._compiled(*args)
 
     @torch.no_grad()
