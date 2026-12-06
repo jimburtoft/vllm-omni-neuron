@@ -103,8 +103,9 @@ class NeuronVAE:
         return self._encoder()(x).cpu().float()
 
     def _decode_tile(self, lat: torch.Tensor, *_args, **_kw) -> torch.Tensor:
+        # The tiler passes a strided time slice; Lite takes only contiguous host tensors.
         out = self._decoder()(lat.to(self.dtype).contiguous().to(self.device))
-        return out.cpu()
+        return out.cpu().contiguous()
 
     @torch.no_grad()
     def decode(self, host_vae, latent: torch.Tensor) -> torch.Tensor:
@@ -122,7 +123,7 @@ class NeuronVAE:
         dec.forward = self._decode_tile
         t0 = time.perf_counter()
         try:
-            chunks = [c.cpu() for c in dec.tiled_decode(latent.to(torch.bfloat16), tiling_config=cfg)]
+            chunks = [c.cpu() for c in dec.tiled_decode(latent.to(torch.bfloat16).contiguous(), tiling_config=cfg)]
         finally:
             dec.forward = orig
         logger.info("[OmniReason] Neuron VAE decode %s: %.2fs", tuple(latent.shape), time.perf_counter() - t0)
