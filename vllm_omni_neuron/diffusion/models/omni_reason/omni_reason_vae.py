@@ -98,8 +98,45 @@ class NeuronVAE:
 
             enc = LTX2VideoEncoder.from_safetensors(self.path, dtype=self.dtype, device="cpu")
             enc.conv_in.to(_HEAD_DTYPE)            # as the plugin's image encoder (host cast)
-            self._enc = PiecewiseEncoder(enc.to(self.device), get_compile_backend_name())
+            run = PiecewiseEncoder(enc.to(self.device), get_compile_backend_name())
+            run.head = self._banded_head(enc, get_compile_backend_name())
+            self._enc = run
         return self._enc
+
+    #: Pixel frames per head band. The encoder head (patchify + a 3x3x3 conv, fp32) on a whole
+    #: 97-frame 256x448 clip overflows the state buffer (NCC_IBIR229); 25 and 49 frames compile.
+    HEAD_BAND = 25
+
+    def _banded_head(self, enc, backend):
+        """The head as compiled frame bands with a 2-frame causal halo (exact: one 3-tap causal
+        time conv, so each output frame reads itself and the 2 frames before)."""
+        from vllm_omni_neuron.diffusion.models.ltx2.ltx2_neuron_vae import VAE_COMPILER_ARGS
+        from vllm_omni_neuron.diffusion.models.ltx2.ltx2_video_vae import patchify
+
+        head_dtype = enc.conv_in.weight.dtype
+
+        def head(s):
+            return enc.conv_in(patchify(s, patch_size_hw=enc.patch_size, patch_size_t=1).to(head_dtype),
+                               causal=True).to(s.dtype).contiguous()
+
+        compiled = torch.compile(head, backend=backend, options={"model_name": "omni_reason_vae_enc_head",
+                                                                 "compiler_args": VAE_COMPILER_ARGS})
+        band, halo = self.HEAD_BAND, 2
+
+        def run(x):
+            f = x.shape[2]
+            if f <= band:
+                return compiled(x)
+            outs = []
+            for lo in range(0, f, band):
+                hi = min(f, lo + band)
+                a = max(0, lo - halo)
+                y = compiled(x[:, :, a:hi].contiguous())
+                outs.append(y[:, :, lo - a:])
+                _ = y.flatten()[0].cpu()           # bound the Lite queue
+            return torch.cat(outs, dim=2)
+
+        return run
 
     @torch.no_grad()
     def encode(self, video: torch.Tensor) -> torch.Tensor:
