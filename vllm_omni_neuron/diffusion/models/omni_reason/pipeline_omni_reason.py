@@ -509,8 +509,15 @@ class NeuronOmniReasonPipeline(nn.Module):
                     xt, tt = fast["slice"](xin, ts)
                     v_u = fast["pad"](fast["cached"](xt, tt, fast["rope_t"], fast["struct_t"], *kv))
             x = update(x, v_c, v_u, cond, keep, sig_dev[i], sig_dev[i + 1], cfg_scale if use_cfg else 1.0)
+            # The Lite runtime queue holds 8 executions. The default step is 4 graphs (prep, cond,
+            # uncond, update), so two steps may be in flight; the prefix-reuse step is 6 graphs
+            # (prep, cond, slice, cached, pad, update), so wait on every step there.
+            if fast is not None:
+                await_device_tensor(x)
+                step_s.append(time.perf_counter() - t0)
+                t0 = time.perf_counter()
+                continue
             if previous is not None:
-                # At most two steps in flight: bounds the Lite runtime's execution queue.
                 await_device_tensor(previous)
                 step_s.append(time.perf_counter() - t0)
                 t0 = time.perf_counter()
