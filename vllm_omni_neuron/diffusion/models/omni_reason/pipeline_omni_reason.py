@@ -186,7 +186,7 @@ class NeuronOmniReasonPipeline(nn.Module):
 
     WARMUP_DEFAULT = ((25, 0, 0), (25, 0, 1), (97, 0, 0))     # buckets 1008 / 2704 / 3696
 
-    @torch.no_grad()
+    @torch.inference_mode()       # the serving forward runs under inference_mode: same dynamo guards
     def run_warmup(self):
         """Compile every graph of the configured request shapes before serving.
 
