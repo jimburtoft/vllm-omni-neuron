@@ -25,25 +25,26 @@ import torch
 logger = logging.getLogger(__name__)
 
 
-def _embedded_forward(self, x, cos_full, sin_full, cos_sliding, sin_sliding, mask):
-    """Gemma3TextEncoderTP.forward (pp == 1) from host-embedded tokens [1, L, HIDDEN]."""
-    from vllm_omni_neuron.diffusion.models.ltx2.ltx2_gemma_te import is_sliding
-
-    hs = [x]
-    for j, layer in enumerate(self.layers):
-        if is_sliding(j):
-            x = layer(x, cos_sliding, sin_sliding, mask, self._reduce)
-        else:
-            x = layer(x, cos_full, sin_full, mask, self._reduce)
-        hs.append(x)
-    hs[-1] = self.norm(x)
-    return torch.stack(hs, dim=0)
+from vllm_omni_neuron.diffusion.models.ltx2.ltx2_gemma_te import Gemma3TextEncoderTP as _GemmaTP  # noqa: E402
 
 
-def _make_embedded_cls():
-    from vllm_omni_neuron.diffusion.models.ltx2.ltx2_gemma_te import Gemma3TextEncoderTP
+class EmbeddedGemmaTP(_GemmaTP):
+    """Gemma3TextEncoderTP (one stage) from host-embedded tokens [1, L, HIDDEN].
 
-    return type("_EmbeddedGemma", (Gemma3TextEncoderTP,), {"forward": _embedded_forward})
+    Module level so that dynamo's caching precompile can pickle the class."""
+
+    def forward(self, x, cos_full, sin_full, cos_sliding, sin_sliding, mask):
+        from vllm_omni_neuron.diffusion.models.ltx2.ltx2_gemma_te import is_sliding
+
+        hs = [x]
+        for j, layer in enumerate(self.layers):
+            if is_sliding(j):
+                x = layer(x, cos_sliding, sin_sliding, mask, self._reduce)
+            else:
+                x = layer(x, cos_full, sin_full, mask, self._reduce)
+            hs.append(x)
+        hs[-1] = self.norm(x)
+        return torch.stack(hs, dim=0)
 
 
 class NeuronGemma:
@@ -93,7 +94,7 @@ class NeuronGemma:
         # Gemma3TextEncoderTP, here with one stage (stage_owner = [True]).
         self._embed_file, self._embed_key = files[pref + "embed_tokens.weight"], pref + "embed_tokens.weight"
         del self.model.embed_tokens
-        self.model.__class__ = _make_embedded_cls()
+        self.model.__class__ = EmbeddedGemmaTP
         self._dtype = dtype
         self.model.to(device)
         self.device = device
