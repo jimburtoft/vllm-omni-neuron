@@ -479,7 +479,10 @@ class NeuronOmniReasonPipeline(nn.Module):
             finally:
                 torch.set_num_threads(threads)
         if deferred:
+            t_enc = time.perf_counter()
             lats = self._encode_on_last_rank(group)
+            if dist.get_rank() == 0:
+                logger.info("[OmniReason] last-rank encode (transfer + encode): %.2fs", time.perf_counter() - t_enc)
             if dist.get_rank() == 0:
                 # Pass 2: pack with the real latents (pre-encoded latents bypass the VAE).
                 p_, s_, r_, h_, w_, f_, win_, g_ = self._defer_pack
