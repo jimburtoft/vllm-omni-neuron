@@ -130,6 +130,7 @@ class NeuronOmniReasonPipeline(nn.Module):
         self.is_output_rank = (not dist.is_initialized()) or dist.get_rank() == 0
         self._encoder = self._vae = self._connectors = None
         self._compiled = None
+        self._compiled_gather = None
         from collections import OrderedDict
 
         self._text_cache = OrderedDict()   # instruction -> (embeds, mask); the reference keeps 4
@@ -607,6 +608,12 @@ class NeuronOmniReasonPipeline(nn.Module):
         fast = None
         if optimization == "fast" and use_cfg:
             fast = self._prefix_plan(batch, rope, struct)
+        cfg_par = self._cfg_parallel_size()
+        if cfg_par == 2 and use_cfg:
+            if fast is not None:
+                raise ValueError("optimization=fast is single-replica only; use reuse with cfg_parallel_size=2")
+            return self._denoise_cfg_parallel(x, dm_dev, sig_dev, steps, rope, struct, self_mask, context, cond,
+                                              keep, cfg_scale, update)
         step_s, previous, t0 = [], None, time.perf_counter()
         kv = None
         for i in range(steps):
@@ -648,6 +655,45 @@ class NeuronOmniReasonPipeline(nn.Module):
         x = x.cpu()
         step_s.append(time.perf_counter() - t0)
         return x, step_s
+
+    @staticmethod
+    def _cfg_parallel_size():
+        try:
+            from vllm_omni.diffusion.distributed.parallel_state import get_classifier_free_guidance_world_size
+
+            return get_classifier_free_guidance_world_size()
+        except Exception:  # noqa: BLE001 - groups not initialized (tests)
+            return 1
+
+    def _denoise_cfg_parallel(self, x, dm_dev, sig_dev, steps, rope, struct, self_mask, context, cond, keep,
+                              cfg_scale, update):
+        """CFG on two TP replicas: CFG rank 0 runs the conditioned pass, rank 1 the unconditioned
+        pass; one compiled all-gather over the CFG group brings both velocities to every rank,
+        which then applies the same (bit-identical) update. One DiT launch per step per rank."""
+        from vllm_omni.diffusion.distributed.parallel_state import get_cfg_group, get_classifier_free_guidance_rank
+
+        tf = self.transformer
+        branch = get_classifier_free_guidance_rank()
+        if self._compiled_gather is None:
+            from vllm_neuron.envs import get_compile_backend_name
+
+            def gather(v):
+                g = get_cfg_group().all_gather(v, separate_tensors=True)
+                return g[0], g[1]
+
+            self._compiled_gather = torch.compile(gather, backend=get_compile_backend_name(), fullgraph=True,
+                                                  dynamic=False, options={"model_name": "omni_reason_cfg_gather"})
+        step_s, t0 = [], time.perf_counter()
+        for i in range(steps):
+            xin, ts = self._prep(x, dm_dev, sig_dev[i])
+            with torch.inference_mode():
+                v = tf(xin, ts, rope, struct, self_mask, *(context if branch == 0 else (None, None)))
+                v_c, v_u = self._compiled_gather(v)
+            x = update(x, v_c, v_u, cond, keep, sig_dev[i], sig_dev[i + 1], cfg_scale)
+            await_device_tensor(x)
+            step_s.append(time.perf_counter() - t0)
+            t0 = time.perf_counter()
+        return x.cpu(), step_s
 
     def _prefix_plan(self, batch, rope, struct):
         """Prefix reuse (``optimization="fast"``): the unconditioned pass keeps the clean condition
