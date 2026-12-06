@@ -39,9 +39,29 @@ class NeuronGemma:
                                              all_reduce=lambda x, g: tensor_model_parallel_all_reduce(x)).eval()
         prev = torch.get_default_dtype()
         torch.set_default_dtype(dtype)
+        orig = gte._weight_files
+
+        def weight_files(root):
+            # Omni-Reason's text_encoder/ is a bare Gemma3TextModel: keys have no prefix
+            # ("embed_tokens.weight", "layers.0..."); the plugin expects an LTX/transformers prefix.
+            try:
+                return orig(root)
+            except ValueError:
+                import json
+                import os
+
+                idx = os.path.join(root, "model.safetensors.index.json")
+                wmap = json.load(open(idx))["weight_map"]
+                files = {k: os.path.join(root, f) for k, f in wmap.items()}
+                if "embed_tokens.weight" not in files:
+                    raise
+                return files, ""
+
+        gte._weight_files = weight_files
         try:
             gte.load_gemma_shard(self.model, text_encoder_dir, rank, dtype)
         finally:
+            gte._weight_files = orig
             torch.set_default_dtype(prev)
         self.model.to(device)
         self.device = device
