@@ -414,7 +414,23 @@ class NeuronOmniReasonPipeline(nn.Module):
                            ref_offset_sec=ix.get("ref_offset_sec", 2.0), offset_step=ix.get("offset_step", 1.0))
         batch = collate([ex])
         if self.text_mode != "synthetic":
-            batch.context, batch.context_mask = self._connectors.refine(batch.context, batch.context_mask)
+            t_r = time.perf_counter()
+            key = (prompt, tuple(batch.context.shape))
+            hit = self._refine_cache.get(key) if hasattr(self, "_refine_cache") else None
+            if hit is None:
+                # The frozen connector (8-layer 1-D transformer on the 1024-token padded text) depends only on the
+                # instruction: cache its output with the instruction (same LRU size as the text cache).
+                ctx, cm = self._connectors.refine(batch.context, batch.context_mask)
+                cache = self.__dict__.setdefault("_refine_cache", OrderedDict())
+                cache[key] = (ctx, cm)
+                while len(cache) > int(os.environ.get("OMNI_REASON_TEXT_CACHE", "4")):
+                    cache.popitem(last=False)
+            else:
+                self._refine_cache.move_to_end(key)
+                ctx, cm = hit
+            batch.context, batch.context_mask = ctx, cm
+            logger.info("[OmniReason] text connector %s: %.2fs", "cached" if hit is not None else "run",
+                        time.perf_counter() - t_r)
         else:
             batch.context_mask = None
         return batch, shape
