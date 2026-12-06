@@ -97,9 +97,9 @@ class NeuronVAE:
     @torch.no_grad()
     def encode(self, video: torch.Tensor) -> torch.Tensor:
         """(B,3,F,H,W) [-1,1] host -> (B,128,F',H',W') normalized latent, fp32 host (== VideoVAE.encode)."""
-        from vllm_omni_neuron.diffusion.models.ltx2.ltx2_neuron_vae import _HEAD_DTYPE
-
-        x = video.to(_HEAD_DTYPE).contiguous().to(self.device)
+        # The plugin's encoder takes the model dtype (its head conv runs fp32 internally and
+        # returns the input dtype), as NeuronImageEncoder does.
+        x = video.to(self.dtype).contiguous().to(self.device)
         return self._encoder()(x).cpu().float()
 
     def _decode_tile(self, lat: torch.Tensor, *_args, **_kw) -> torch.Tensor:
