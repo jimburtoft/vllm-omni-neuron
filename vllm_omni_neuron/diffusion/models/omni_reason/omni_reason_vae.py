@@ -67,6 +67,13 @@ class NeuronVAE:
 
     def __init__(self, component_dir: str | Path, cache_dir: str | Path, device: torch.device,
                  dtype: torch.dtype = torch.bfloat16):
+        # The temporal tiles of the shipped lengths have 4-7 latent frames (4 shapes), and the
+        # encoder sees 3 clip lengths + 1-frame images. The plugin sizes the dynamo cache for one
+        # shape per piece; above the limit a piece runs eager, which fails on Neuron. Allow 8.
+        import torch._dynamo as dynamo
+
+        dynamo.config.cache_size_limit = max(dynamo.config.cache_size_limit, 8 * 64)
+        dynamo.config.accumulated_cache_size_limit = max(dynamo.config.accumulated_cache_size_limit, 16 * 64)
         self.path = ltx_format_vae(component_dir, cache_dir)
         self.device, self.dtype = device, dtype
         self._dec = self._enc = None
