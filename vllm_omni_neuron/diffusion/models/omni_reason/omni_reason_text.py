@@ -25,6 +25,27 @@ import torch
 logger = logging.getLogger(__name__)
 
 
+def _embedded_forward(self, x, cos_full, sin_full, cos_sliding, sin_sliding, mask):
+    """Gemma3TextEncoderTP.forward (pp == 1) from host-embedded tokens [1, L, HIDDEN]."""
+    from vllm_omni_neuron.diffusion.models.ltx2.ltx2_gemma_te import is_sliding
+
+    hs = [x]
+    for j, layer in enumerate(self.layers):
+        if is_sliding(j):
+            x = layer(x, cos_sliding, sin_sliding, mask, self._reduce)
+        else:
+            x = layer(x, cos_full, sin_full, mask, self._reduce)
+        hs.append(x)
+    hs[-1] = self.norm(x)
+    return torch.stack(hs, dim=0)
+
+
+def _make_embedded_cls():
+    from vllm_omni_neuron.diffusion.models.ltx2.ltx2_gemma_te import Gemma3TextEncoderTP
+
+    return type("_EmbeddedGemma", (Gemma3TextEncoderTP,), {"forward": _embedded_forward})
+
+
 class NeuronGemma:
     def __init__(self, text_encoder_dir: str, device: torch.device, dtype: torch.dtype = torch.bfloat16):
         from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
@@ -62,9 +83,18 @@ class NeuronGemma:
         gte._weight_files = weight_files
         try:
             gte.load_gemma_shard(self.model, text_encoder_dir, rank, dtype)
+            files, pref = weight_files(text_encoder_dir)
         finally:
             gte._weight_files = orig
             torch.set_default_dtype(prev)
+        # The 262208 x 3840 embedding table (1.9 GB) would be replicated on every core. Embed on
+        # the host instead (the plugin's _HostEmbedding contract: rows * sqrt(HIDDEN) in fp32, then
+        # the weight dtype) and run the layers from embedded tokens: the "pp > 1" input of
+        # Gemma3TextEncoderTP, here with one stage (stage_owner = [True]).
+        self._embed_file, self._embed_key = files[pref + "embed_tokens.weight"], pref + "embed_tokens.weight"
+        del self.model.embed_tokens
+        self.model.__class__ = _make_embedded_cls()
+        self._dtype = dtype
         self.model.to(device)
         self.device = device
         self._compiled = None
@@ -90,7 +120,13 @@ class NeuronGemma:
         padded = torch.cat([real, real.new_zeros(length - n)])
         rope = gte.rope_tables(length, torch.float32)
         tables = [*rope["full"], *rope["sliding"], gte.causal_mask(length, n)]
-        hs = self._run(padded[None].to(self.device), *(t.to(self.device) for t in tables))   # (49, 1, Lb, D)
+        from safetensors import safe_open
+
+        with safe_open(self._embed_file, "pt") as f:
+            table = f.get_slice(self._embed_key)
+            rows = torch.stack([table[int(i):int(i) + 1][0] for i in padded.tolist()])
+        x = (rows.float() * torch.tensor(gte.HIDDEN ** 0.5, dtype=torch.float32)).to(self._dtype)[None]
+        hs = self._run(x.to(self.device), *(t.to(self.device) for t in tables))   # (49, 1, Lb, D)
         hs = hs.cpu().float()[:, 0, :n]
         L = input_ids.shape[1]
         out = torch.zeros(hs.shape[0], 1, L, hs.shape[-1])
