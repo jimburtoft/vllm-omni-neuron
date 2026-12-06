@@ -286,16 +286,28 @@ class NeuronOmniReasonPipeline(nn.Module):
         holds the decoder's activations): rank 0 queues the clips here and ``_encode_on_last_rank``
         encodes them collectively. A placeholder latent is returned now and replaced afterwards."""
         if self.video_vae == "neuron" and self.is_output_rank:
-            if dist.is_initialized() and dist.get_world_size() > 1:
-                return self._DeferredEncoder(self)
-            return self._neuron_vae()
+            return self._DeferredEncoder(self) if dist.is_initialized() and dist.get_world_size() > 1 \
+                else self._SingleRankEncoder(self)
         return self._host_vae()
+
+    class _SingleRankEncoder:
+        def __init__(self, pipe):
+            self.pipe = pipe
+
+        def encode(self, video):
+            vae = self.pipe._host_vae() if video.shape[2] == 1 else self.pipe._neuron_vae()
+            return vae.encode(video)
 
     class _DeferredEncoder:
         def __init__(self, pipe):
             self.pipe = pipe
 
         def encode(self, video):
+            if video.shape[2] == 1:
+                # A still image: the host VAE encodes one frame in ~0.1 s (the Neuron piecewise encoder
+                # takes ~2.6 s at one frame: its 512-ch residual graphs are sized for clips) and is the
+                # reference path.
+                return self.pipe._host_vae().encode(video)
             q = self.pipe.__dict__.setdefault("_enc_queue", [])
             q.append(video.detach().cpu().contiguous())
             b, _, f, h, w = video.shape
