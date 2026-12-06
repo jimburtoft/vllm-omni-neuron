@@ -508,6 +508,13 @@ class NeuronOmniReasonPipeline(nn.Module):
                 else:
                     xt, tt = fast["slice"](xin, ts)
                     v_u = fast["pad"](fast["cached"](xt, tt, fast["rope_t"], fast["struct_t"], *kv))
+                    if os.environ.get("OMNI_REASON_FAST_CHECK") and i in (1, 10, 25, 49):
+                        ref = tf(xin, ts, rope, struct, self_mask, None, None)
+                        P = fast["P"]
+                        a, b = v_u.cpu().float()[:, P:], ref.cpu().float()[:, P:]
+                        logger.info("[OmniReason] fast check step %d: v_u cached vs full rel %.4f cos %.6f", i,
+                                    ((a - b).norm() / b.norm()).item(),
+                                    torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0).item())
             x = update(x, v_c, v_u, cond, keep, sig_dev[i], sig_dev[i + 1], cfg_scale if use_cfg else 1.0)
             # The Lite runtime queue holds 8 executions. The default step is 4 graphs (prep, cond,
             # uncond, update), so two steps may be in flight; the prefix-reuse step is 6 graphs
