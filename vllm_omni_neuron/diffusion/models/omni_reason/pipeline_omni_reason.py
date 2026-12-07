@@ -107,7 +107,7 @@ class NeuronOmniReasonPipeline(nn.Module):
         mc = dict(od_config.model_config or {})
         self.random_weights = bool(mc.pop("random_weights", False))
         self.text_mode = mc.pop("text_encoder", "host")       # host | synthetic (tests, no Gemma)
-        self.vae_mode = mc.pop("vae", "host")                 # host | none (latent output, tests)
+        self.vae_mode = mc.pop("vae", "host")      # host | none (latent in, latent out) | encode_only (latent out)
         # "reuse" (exact reference sampling) | "fast" (opt-in prefix reuse for the unconditioned
         # pass; a request can override with extra_params {"optimization": ...}).
         self.optimization = mc.pop("optimization", "reuse")
@@ -932,8 +932,8 @@ class NeuronOmniReasonPipeline(nn.Module):
             if self._traj:
                 torch.save(self._traj, os.path.join(dump, f"traj_{frames}f_{stamp}.pt"))
         t0 = time.perf_counter()
-        if self.vae_mode == "none":
-            video = latent
+        if self.vae_mode in ("none", "encode_only"):
+            video = latent                     # latent output (tests): no decode
         elif self.is_output_rank:
             # The plugin pins each worker to one host thread (one Lite worker per core); the VAE
             # decode runs on rank 0's host after sampling, so give it the reference's decode pool.
