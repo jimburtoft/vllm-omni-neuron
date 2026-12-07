@@ -23,7 +23,7 @@ get_bounded_launch()  # build the Lite HOP eagerly, outside the traced region
 dev = torch.device("neuron:0")
 backend = get_compile_backend_name()
 res = []
-# (T, condition prefix P): robot-25 1008/560, 49f+ref 2704/2256, 97f 3696/2240
+# (T, condition prefix P): 1008/560 (25 frames), 2704/2256 (49 frames + reference), 3696/2240 (97 frames)
 for T, P in ((1008, 560), (2704, 2256), (3696, 2240)):
     torch.manual_seed(T)
     H, D = 8, 128

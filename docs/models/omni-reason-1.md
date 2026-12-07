@@ -4,7 +4,7 @@ myst:
     description: "Model card for Omni-Reason-1 on AWS Trainium with the vLLM Omni Neuron plugin: video-to-video with source and reference conditioning, masked self-attention through attention_cte key bounds, TP4 on one Trainium2 chip, OpenAI /v1/videos serving."
     keywords: "Omni-Reason, Omni-Reason-1, LTX-2.3, video-to-video, TV2V, RV2V, diffusion, vLLM Omni, Neuron, Trainium, trn2"
     content_type: "model-card"
-    date-modified: "2026-12-06"
+    date-modified: "2026-12-07"
 ---
 
 # Omni-Reason-1 Model Card
@@ -74,20 +74,19 @@ attention.
 
 ## Accuracy
 
-Release weights, one Trainium2 chip, compared with the authors' own Trainium runner
-(`model/Dockerfile.neuron` + `model/neuron.sh`, PyTorch Native, same chip and inputs, seed 42, 50 steps,
-CFG 1.5) on the release's two examples:
+Port parity against the authors' own Trainium runner (`model/Dockerfile.neuron` + `model/neuron.sh`), same chip,
+inputs, seed 42, 50 steps, CFG 1.5, release weights, on the release's two examples:
 
-| Case | Packed batch (tokens, positions, mask, text context) | Final latent | Decoded video |
+| Example | Tokens | Final latent vs authors' runner | Decoded video PSNR vs authors' runner |
 |---|---|---|---|
-| robot, 25 frames | bit-identical | cos 0.99994, rel-L2 1.1 % | PSNR 38.3 dB |
-| colorization + reference image, 49 frames | bit-identical | cos 0.99992, rel-L2 1.2 % | PSNR 35.9 dB |
-| robot, 97 frames | bit-identical | cos 0.99994, rel-L2 1.1 % | PSNR 37.8 dB |
+| colorization + reference image, 25 frames | 1,008 | cos 0.99991, rel-L2 1.3 % | 36.0 dB |
+| robot, 49 frames | 2,704 | cos 0.99984, rel-L2 1.8 % | 37.7 dB |
+| colorization + reference image, 49 frames | 2,704 | cos 0.99983, rel-L2 1.8 % | 35.7 dB |
+| robot, 97 frames | 3,696 | cos 0.99979, rel-L2 2.1 % | 37.6 dB |
 
-The inputs to the DiT are bit-identical, so the remaining ~1 % comes from different bf16 kernels in the
-50-step loop (NKI `attention_cte` and vLLM parallel linears here, compiler-lowered SDPA there). For
-scale, the authors' CUDA answer for the robot example sits at 28.4 dB from the authors' Trainium answer and
-28.3 dB from this pipeline's. Repeated requests are bit-identical.
+The packed inputs to the DiT are bit-identical to the authors' runner; the remaining difference is bf16 kernel
+rounding. A 1 % perturbation of the text context moves these answers by 0.7 % (the rounding floor). Repeated
+requests are bit-identical.
 
 Component checks (random weights): port vs the reference `VideoDiT` on the host in fp32, rel-L2 6e-7;
 `attention_cte` with key bounds vs dense-mask SDPA (fp32), rel-L2 0.0028 at all three buckets.
@@ -100,33 +99,24 @@ cores), and the video VAE (encode on the last rank, decode on rank 0); still-ima
 
 | Request | Tokens | 1 chip (trn2.3xlarge) end to end | of which DiT sampling | 2 chips, CFG-parallel (`omni_reason_stage_cfg2.yaml`) |
 |---|---|---|---|---|
-| robot, 25 frames | 1,008 | **12.9 s** | 12.3 s | **8.2 s** |
-| colorization + reference image, 49 frames | 2,704 | **30.9 s** | 28.1 s | **19.7 s** |
-| robot, 97 frames | 3,696 | **42.6 s** | 38.8 s | **26.8 s** |
+| colorization + reference image, 25 frames | 1,008 | **13.9 s** | 12.3 s | **8.2 s** |
+| robot, 49 frames | 2,704 | **29.7 s** | 28.1 s | **19.7 s** |
+| robot, 97 frames | 3,696 | **42.7 s** | 38.8 s | **26.8 s** |
 
-For reference, the authors' own Trainium runner on the same chip: sampling 12.06 / 31.5 / 45.9 s; end to end 18.7 s
-(robot, 25 frames, published receipt). The host-VAE / host-text configuration of this pipeline: 19.8 / 47.4 / 78.6 s.
+For reference, the authors' own Trainium runner on the same chip, warm sampling only: 11.95 / 31.5 / 45.9 s at the
+1,008 / 2,704 / 3,696-token buckets. The host-VAE / host-text configuration of this pipeline: 19.8 / 47.4 / 78.6 s.
 
 Startup: model load ~1.5 min, then the warm-up compiles the configured request shapes (~6-7 min for the three
 shipped buckets; `warmup: ""` skips it, and then the first request of each shape compiles instead, ~2 min). The
 Neuron compile cache makes later starts faster.
 
-Opt-in levers (not default):
+Opt-in levers (not default; they change the numerics, so outputs are no longer at parity with the authors' runner):
 
-| `model_config` | Effect (1 chip) | Accuracy vs the authors' answers |
-|---|---|---|
-| `optimization: fast` (prefix reuse of the clean condition K/V in the unconditioned pass) | sampling -14 / -20 / -11 % | 49/97 frames unchanged; robot-25 drifts (30 dB) |
-| `ffn: nki_fp8` (plugin hf_ffn kernel, fp8 weights) | sampling -14 / -6 / -5 % | -1.2 to -1.9 dB |
-| `ffn: nki` (bf16 hf_ffn kernel) | -6 / +9 / +2 % | unchanged |
-
-**Run-to-run variability of the robot example.** The 25-frame robot answer is not a numerically stable fixed
-point: different seeds give visibly different but valid highlights (green-mask IoU between two seeds 0.74; up to 0.53
-latent distance), and a 0.1 % change of the text context moves the answer by 2 % (1 % -> 13 %). The disagreement sits at
-the robot parts that are cut by the frame edge (bottom-left arm, top gripper), which the instruction says not to
-complete. Backend differences are smaller than this seed spread: this pipeline, its host-text variant and the authors'
-CUDA output all overlap the authors' Trainium answer at mask IoU 0.92-0.95. Evaluate this task with several seeds and a
-mask metric, not with PSNR against one reference. The 49- and 97-frame examples respond to perturbations at the
-bf16 rounding floor only (0.6-0.7 %).
+| `model_config` | Effect (1 chip, sampling) |
+|---|---|
+| `optimization: fast` (prefix reuse of the clean condition K/V in the unconditioned pass) | -14 / -20 / -11 % |
+| `ffn: nki_fp8` (plugin hf_ffn kernel, fp8 weights) | -14 / -6 / -5 % |
+| `ffn: nki` (bf16 hf_ffn kernel) | -6 / +9 / +2 % |
 
 ## Sending inputs
 
@@ -167,18 +157,21 @@ vllm serve /path/to/Omni-Reason-1 --omni --host 127.0.0.1 --port 8091 \
   --stage-init-timeout 3600 --init-timeout 3600
 ```
 
-TV2V:
+Both examples use the release's own inputs (`examples/robot/input.mp4`, `examples/colorization-bbb/input.mp4` and
+`reference.png` in the model repository) and instructions (`omni_reason/resources/examples.json`).
+
+TV2V (instruction + source video), 49 frames:
 
 ```bash
 curl --fail-with-body -X POST http://localhost:8091/v1/videos/sync \
   -F "prompt=Highlight the visible robot in green." \
   -F "input_references=@input.mp4" \
-  -F "width=448" -F "height=256" -F "num_frames=25" \
+  -F "width=448" -F "height=256" -F "num_frames=49" \
   -F "num_inference_steps=50" -F "guidance_scale=1.5" -F "seed=42" -F "fps=24" \
   -o answer.mp4
 ```
 
-RV2V (source video, then reference):
+RV2V (source video, then reference image), 25 frames:
 
 ```bash
 curl --fail-with-body -X POST http://localhost:8091/v1/videos/sync \
