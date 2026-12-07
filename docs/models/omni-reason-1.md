@@ -119,9 +119,14 @@ Opt-in levers (not default):
 | `ffn: nki_fp8` (plugin hf_ffn kernel, fp8 weights) | sampling -14 / -6 / -5 % | -1.2 to -1.9 dB |
 | `ffn: nki` (bf16 hf_ffn kernel) | -6 / +9 / +2 % | unchanged |
 
-The 25-frame robot example is unusually sensitive: a 0.2-0.4 % difference in the text context (for example the
-Neuron Gemma vs the host Gemma) moves its final latent by up to 14 % (still a correct answer, 32-38 dB); the
-49/97-frame examples move by under 2 %.
+**Run-to-run variability of the robot example.** The 25-frame robot answer is not a numerically stable fixed
+point: different seeds give visibly different but valid highlights (green-mask IoU between two seeds 0.74; up to 0.53
+latent distance), and a 0.1 % change of the text context moves the answer by 2 % (1 % -> 13 %). The disagreement sits at
+the robot parts that are cut by the frame edge (bottom-left arm, top gripper), which the instruction says not to
+complete. Backend differences are smaller than this seed spread: this pipeline, its host-text variant and the authors'
+CUDA output all overlap the authors' Trainium answer at mask IoU 0.92-0.95. Evaluate this task with several seeds and a
+mask metric, not with PSNR against one reference. The 49- and 97-frame examples respond to perturbations at the
+bf16 rounding floor only (0.6-0.7 %).
 
 ## Sending inputs
 
