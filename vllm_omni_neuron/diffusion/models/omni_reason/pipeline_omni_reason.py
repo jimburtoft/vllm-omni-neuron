@@ -586,13 +586,28 @@ class NeuronOmniReasonPipeline(nn.Module):
         scheduler = (OmniReasonScheduler.from_pretrained(str(sched_dir), local_files_only=True)
                      if sched_dir.is_dir() else FlowMatchScheduler())
         dev, dt = self.device, self.dtype
+        dbg = self.__dict__.get("_debug") or {}
+        if dbg.get("ctx_eps") and batch.context is not None:
+            # debug: perturb the refined text context by a relative eps (fixed direction from debug_seed)
+            import copy
+
+            batch = copy.copy(batch)
+            gp = torch.Generator().manual_seed(int(dbg.get("debug_seed", 1)) + 7)
+            c = batch.context.float()
+            batch.context = (c + float(dbg["ctx_eps"]) * c.std() * torch.randn(c.shape, generator=gp)).to(batch.context.dtype)
         rope, struct, self_mask, context = self._prepare_static(batch)
         dm = batch.denoise_mask.float()                                  # (B,T) host
         g = torch.Generator().manual_seed(int(seed))
         # Reference numerics (``inference.pipeline.generate`` + ``sample``): the packed tokens and the
         # noise are bf16 on the device, so the initial state and the restored conditions are the
         # bf16 values widened to fp32.
-        noise = torch.randn(batch.tokens.shape, generator=g, dtype=torch.float32).to(dt)
+        noise = torch.randn(batch.tokens.shape, generator=g, dtype=torch.float32)
+        dbg = self.__dict__.get("_debug") or {}
+        if dbg.get("noise_eps"):
+            # debug: perturb the initial noise by a relative eps (fixed direction from debug_seed)
+            gp = torch.Generator().manual_seed(int(dbg.get("debug_seed", 1)))
+            noise = noise + float(dbg["noise_eps"]) * torch.randn(noise.shape, generator=gp)
+        noise = noise.to(dt)
         tokens = batch.tokens.to(dt)
         x_host = torch.where(dm.unsqueeze(-1).bool(), noise, tokens).float()
         cond_host = x_host
@@ -639,6 +654,8 @@ class NeuronOmniReasonPipeline(nn.Module):
                                     ((a - b).norm() / b.norm()).item(),
                                     torch.nn.functional.cosine_similarity(a.flatten(), b.flatten(), dim=0).item())
             x = update(x, v_c, v_u, cond, keep, sig_dev[i], sig_dev[i + 1], cfg_scale if use_cfg else 1.0)
+            if dbg.get("traj_every") and self.is_output_rank and (i + 1) % int(dbg["traj_every"]) == 0:
+                self.__dict__.setdefault("_traj", []).append((i + 1, x.cpu().float(), v_c.cpu().float(), v_u.cpu().float()))
             # The Lite runtime queue holds 8 executions. The default step is 4 graphs (prep, cond,
             # uncond, update), so two steps may be in flight; the prefix-reuse step is 6 graphs
             # (prep, cond, slice, cached, pad, update), so wait on every step there.
@@ -866,6 +883,10 @@ class NeuronOmniReasonPipeline(nn.Module):
         cfg = params.guidance_scale if params.guidance_scale_provided and params.guidance_scale is not None else DEFAULT_CFG
         seed = params.seed if params.seed is not None else DEFAULT_SEED
         windows = {k: extra[k] for k in ("source_frames", "reference_frames", "source_start", "reference_start") if k in extra}
+        # debug knobs (tests only; require OMNI_REASON_DEBUG=1): noise_eps, ctx_eps, debug_seed, traj_every
+        self._debug = {k: extra[k] for k in ("noise_eps", "ctx_eps", "debug_seed", "traj_every") if k in extra} \
+            if os.environ.get("OMNI_REASON_DEBUG") == "1" else {}
+        self._traj = []
 
         t0 = time.perf_counter()
         batch, shape = self._build_batch_rank0(prompt, sources, references, height, width, frames, windows)
@@ -904,10 +925,12 @@ class NeuronOmniReasonPipeline(nn.Module):
         latent = target_latent(x, batch.segment_boundaries, *shape)
         dump = os.environ.get("OMNI_REASON_DUMP_LATENT")
         if dump and self.is_output_rank:
-            stamp = int(time.time() * 1000)
+            stamp = f"{int(time.time() * 1000)}{('_' + extra['tag']) if extra.get('tag') else ''}"
             torch.save(latent.float(), os.path.join(dump, f"latent_{frames}f_{stamp}.pt"))
             torch.save({k: v for k, v in vars(batch).items() if isinstance(v, torch.Tensor)},
                        os.path.join(dump, f"batch_{frames}f_{stamp}.pt"))
+            if self._traj:
+                torch.save(self._traj, os.path.join(dump, f"traj_{frames}f_{stamp}.pt"))
         t0 = time.perf_counter()
         if self.vae_mode == "none":
             video = latent
