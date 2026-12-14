@@ -40,7 +40,50 @@ def compile_fn():
     from libtorch_neuronx_lite.compile.native_backend import register
     backend = register()
     torch._dynamo.config.cache_size_limit = 256
-    return lambda m: torch.compile(m, backend=backend, dynamic=False, fullgraph=True)
+    seen: dict = {}
+
+    def _compile(m):
+        # torch caching-precompile keys a saved package by the forward function's qualname + first line, so every
+        # instance of one class (a MoshiFrame per context bucket, an _EncGather per batch bucket) writes the same
+        # package path and the last instance's entries overwrite the others' -- a warm start then re-traces those
+        # graphs (Task 080). Give the 2nd, 3rd, ... instance of a class its own forward function (same bytecode,
+        # so the same graph and NEFF) with a distinct, deterministic qualname.
+        if os.environ.get("MOSHI_PC_UNIQUE", "1") == "1" and isinstance(m, torch.nn.Module):
+            cls = type(m)
+            n = seen.get(cls, 0)
+            seen[cls] = n + 1
+            if n > 0:
+                # a module-level subclass per instance index (picklable: the guards pickle the module), whose forward
+                # is a distinct code object (Dynamo's cache entries and the package table are keyed by code object)
+                # with a distinct name (the package key is qualname + first line). Same bytecode -> same graph/NEFF.
+                m.__class__ = _pc_subclass(cls, n)
+        return torch.compile(m, backend=backend, dynamic=False, fullgraph=True)
+    return _compile
+
+
+_PC_SUBCLASSES: dict = {}
+
+
+def _pc_subclass(cls, n):
+    """`<cls>__i<n>`: a subclass of `cls` registered in cls's module, with forward re-made as a new function of the
+    same bytecode with qualname `<cls>__i<n>.forward` (torch caching-precompile keys it separately from cls.forward)."""
+    import sys
+    import types
+    key = (cls, n)
+    sub = _PC_SUBCLASSES.get(key)
+    if sub is not None:
+        return sub
+    f0 = cls.forward
+    name = f"{cls.__name__}__i{n}"
+    co = f0.__code__.replace(co_qualname=f"{name}.forward")
+    f = types.FunctionType(co, f0.__globals__, "forward", f0.__defaults__, f0.__closure__)
+    f.__qualname__ = f"{name}.forward"
+    f.__kwdefaults__ = f0.__kwdefaults__
+    f.__module__ = cls.__module__
+    sub = type(name, (cls,), {"forward": f, "__module__": cls.__module__, "__qualname__": name})
+    setattr(sys.modules[cls.__module__], name, sub)
+    _PC_SUBCLASSES[key] = sub
+    return sub
 
 
 def model_dir(name_or_path: str) -> str | None:

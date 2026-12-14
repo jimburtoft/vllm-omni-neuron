@@ -28,6 +28,15 @@ def load_wav(p):
     return x
 
 
+def _lag_windows(arrivals, got, lag, w=20.0):
+    ts = [t for (t, _), g in zip(arrivals, got) if g >= 1]
+    out = []
+    for k in range(int(max(ts) // w) + 1 if ts else 0):
+        v = [l for t, l in zip(ts, lag) if k * w <= t < (k + 1) * w]
+        out.append(round(float(np.median(v)) * 1e3) if v else None)
+    return out
+
+
 async def one_session(i, args, pcm, model):
     from vllm_omni.clients.duplex import AudioFormat, DuplexClient, SessionConfig
     kw = {}
@@ -83,7 +92,9 @@ async def one_session(i, args, pcm, model):
                 lag_p50_ms=float(np.median(lag) * 1e3) if lag else None,
                 lag_p99_ms=float(np.quantile(lag, 0.99) * 1e3) if lag else None,
                 lag_max_ms=float(np.max(lag) * 1e3) if lag else None,
-                send_late_p99_ms=float(np.quantile(late, 0.99) * 1e3) if late else None), wav
+                send_late_p99_ms=float(np.quantile(late, 0.99) * 1e3) if late else None,
+                # lag over the session: p50 per 20 s window of arrival time (where a backlog builds / drains)
+                lag_by_20s=_lag_windows(arrivals, got, lag)), wav
 
 
 async def main_async(args):

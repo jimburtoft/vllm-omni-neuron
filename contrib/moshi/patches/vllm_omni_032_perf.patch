@@ -1,0 +1,2422 @@
+diff --git a/vllm_omni/engine/duplex/commands.py b/vllm_omni/engine/duplex/commands.py
+index 8551078..daf400a 100644
+--- a/vllm_omni/engine/duplex/commands.py
++++ b/vllm_omni/engine/duplex/commands.py
+@@ -103,7 +103,8 @@ class AppendAudio(DuplexCommand, _duplex_wire.AppendAudio):
+     #: Empty ``audio`` with ``video_frames`` is legal when capabilities allow video without audio.
+     audio: bytes = b""
+ 
+-    def payload(self) -> dict[str, object]:
++    def payload(self, *, encode_audio: bool = True) -> dict[str, object]:
++        """The legacy append dict; ``encode_audio=False`` keeps ``audio`` as the decoded bytes."""
+         data = DuplexCommand.payload(self)
+         hints = data.pop("hints", None)
+         if isinstance(hints, Mapping):
+@@ -117,7 +118,7 @@ class AppendAudio(DuplexCommand, _duplex_wire.AppendAudio):
+             merged.update(data)
+             data = merged
+         if self.audio:
+-            data["audio"] = base64.b64encode(self.audio).decode("ascii")
++            data["audio"] = base64.b64encode(self.audio).decode("ascii") if encode_audio else self.audio
+         else:
+             data.pop("audio", None)
+         if not data.get("video_frames"):
+diff --git a/vllm_omni/engine/duplex/messages.py b/vllm_omni/engine/duplex/messages.py
+index a7a084c..7b09707 100644
+--- a/vllm_omni/engine/duplex/messages.py
++++ b/vllm_omni/engine/duplex/messages.py
+@@ -14,11 +14,12 @@ from __future__ import annotations
+ 
+ from typing import TYPE_CHECKING, Literal
+ 
++from vllm_omni.engine.duplex.config import DuplexCapabilities
+ from vllm_omni.engine.messages import EngineQueueMessage
+ 
+ if TYPE_CHECKING:
+     from vllm_omni.engine.duplex.commands import DuplexCommand
+-    from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
++    from vllm_omni.engine.duplex.config import DuplexSessionConfig
+     from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
+     from vllm_omni.engine.duplex.events import DuplexEvent
+ 
+diff --git a/vllm_omni/engine/duplex/plugin.py b/vllm_omni/engine/duplex/plugin.py
+index b399cc8..26378bd 100644
+--- a/vllm_omni/engine/duplex/plugin.py
++++ b/vllm_omni/engine/duplex/plugin.py
+@@ -360,6 +360,9 @@ class DuplexModelPlugin(ABC):
+ 
+     projects_intermediate_outputs: bool = False
+     plugin_id: str = ""
++    #: Whether ``plan_append`` reads its ``session_config`` (conversation history etc.); False skips
++    #: building it per append (#8405).
++    plans_from_session_config: bool = True
+     private_runtime_config_keys: frozenset[str] = frozenset()
+     #: Samples per silence unit the runner appends to keep a model turn going.
+     silence_continuation_samples: int = 16000
+diff --git a/vllm_omni/engine/duplex/process_engine.py b/vllm_omni/engine/duplex/process_engine.py
+new file mode 100644
+index 0000000..832fa8b
+--- /dev/null
++++ b/vllm_omni/engine/duplex/process_engine.py
+@@ -0,0 +1,741 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
++
++"""Process-owned native duplex runtime and its session-only engine client.
++
++Only a privately inherited socketpair connects the frontend and worker. Typed
++commands/events are encoded as MessagePack data, never executable objects.
++The native engine retains its orchestrator thread and owns all stage clients.
++"""
++
++from __future__ import annotations
++
++import asyncio
++import itertools
++import multiprocessing
++import os
++import signal
++import socket
++import traceback
++from collections.abc import Callable
++from contextlib import suppress
++from dataclasses import dataclass
++from functools import partial
++from typing import Any, Protocol
++
++import anyio
++import msgpack
++import msgspec
++import uvloop
++from anyio.abc import TaskGroup
++from vllm.logger import init_logger
++from vllm.v1.engine.exceptions import EngineDeadError
++
++from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability
++from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
++from vllm_omni.engine.duplex import commands, events
++from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
++from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer, DuplexOutputOverflowError
++from vllm_omni.engine.duplex.events import AudioDelta, ResponseDone, SessionClosed, error_event
++from vllm_omni.engine.duplex.messages import DuplexControlResultMessage, DuplexSessionError, DuplexSessionEventMessage
++
++logger = init_logger(__name__)
++_QUEUE_SIZE = 2048
++_QUEUE_BYTES = 16 * 1024 * 1024
++_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
++_READ_BYTES = 64 * 1024
++_COMMAND_TYPES = {
++    value.__name__: value
++    for value in vars(commands).values()
++    if isinstance(value, type) and issubclass(value, commands.DuplexCommand)
++}
++_EVENT_TYPES = {
++    value.__name__: value
++    for value in vars(events).values()
++    if isinstance(value, type) and issubclass(value, events.DuplexEvent)
++}
++_CONTROLS = frozenset({"open_session_async", "close_session_async", "resume_session_async", "touch_session_async"})
++
++
++class WorkerRuntime(Protocol):
++    """Factory result; the process module has no entrypoint/model imports."""
++
++    model: str
++    engine: Any  # Native engine or the lightweight engine used by spawn tests.
++    process_warmup_audio: dict[str, object]
++
++    async def check_health(self) -> None: ...
++
++    def shutdown(self) -> None: ...
++
++
++EngineFactory = Callable[[str, dict[str, Any]], WorkerRuntime]
++
++
++@dataclass(frozen=True)
++class ProcessDuplexStageMetadata:
++    """Small deployment snapshot; stage clients and processors stay in the worker."""
++
++    stage_id: int
++    stage_type: str
++    engine_args: dict[str, int | None]
++
++
++@dataclass(frozen=True)
++class ProcessDuplexMetadata:
++    """Serializable startup facts needed by the frontend without stage clients."""
++
++    model: str
++    num_stages: int
++    stage_configs: list[ProcessDuplexStageMetadata]
++    config_path: str | None
++    duplex_session_config: DuplexSessionRuntimeConfig
++    duplex_capabilities: DuplexCapabilities
++    frontend_group_count: int
++    frontend_max_sessions: int
++    warmup_audio: dict[str, object]
++    endpoint_restrictions: list[tuple[str, str]]
++
++    @classmethod
++    def from_runtime(cls, runtime: WorkerRuntime) -> ProcessDuplexMetadata:
++        """Snapshot deployment facts after the native runtime has initialized."""
++        engine = runtime.engine
++        stages = []
++        for stage, vllm_config in zip(engine.stage_configs, engine.stage_vllm_configs):
++            model_config = getattr(vllm_config, "model_config", None)
++            max_model_len = getattr(model_config, "max_model_len", None)
++            stages.append(
++                ProcessDuplexStageMetadata(
++                    stage_id=stage.stage_id,
++                    stage_type=getattr(stage.stage_type, "value", stage.stage_type),
++                    engine_args={
++                        "max_model_len": max_model_len
++                        if max_model_len is not None
++                        else stage.engine_args.get("max_model_len")
++                    },
++                )
++            )
++        return cls(
++            model=runtime.model,
++            num_stages=engine.num_stages,
++            stage_configs=stages,
++            config_path=engine.config_path,
++            duplex_session_config=engine.duplex_session_config,
++            duplex_capabilities=engine.duplex_capabilities,
++            frontend_group_count=engine.duplex_frontend_group_count,
++            frontend_max_sessions=engine.duplex_frontend_max_sessions,
++            warmup_audio=runtime.process_warmup_audio,
++            endpoint_restrictions=[(r.capability.name, r.reason) for r in engine.endpoint_restrictions],
++        )
++
++
++class _MessageSocket:
++    """Bounded FIFO with one async writer and a streaming MessagePack reader."""
++
++    def __init__(
++        self,
++        reader: asyncio.StreamReader,
++        writer: asyncio.StreamWriter,
++        unpacker: msgpack.Unpacker | None = None,
++    ) -> None:
++        self.reader, self.writer = reader, writer
++        self.unpacker = unpacker if unpacker is not None else _new_unpacker()
++        self.queue: asyncio.Queue[bytes] = asyncio.Queue(_QUEUE_SIZE)
++        self.pending_bytes = 0
++        self._space = asyncio.Event()
++        self._failure: str | None = None
++
++    @staticmethod
++    def entry(message: tuple[Any, ...]) -> bytes:
++        """Encode one message and reject payloads exceeding the queue byte budget."""
++        payload = msgspec.msgpack.encode(message)
++        if len(payload) > _QUEUE_BYTES:
++            raise ValueError("Duplex IPC message exceeds the 16 MiB queue budget")
++        return payload
++
++    def put_nowait(self, entry: bytes) -> None:
++        """Admit encoded data without waiting; raise QueueFull or engine_dead."""
++        if self._failure is not None:
++            raise DuplexSessionError(self._failure, code="engine_dead")
++        if self.pending_bytes + len(entry) > _QUEUE_BYTES:
++            raise asyncio.QueueFull
++        self.queue.put_nowait(entry)
++        self.pending_bytes += len(entry)
++
++    async def send(self, message: tuple[Any, ...], *, timeout: float | None = None) -> None:
++        """Wait for queue admission, not peer delivery.
++
++        The optional timeout bounds capacity waits and reports retryable
++        backpressure. Cancellation before admission leaves no queued message.
++        """
++        entry = self.entry(message)
++        try:
++            self.put_nowait(entry)
++        except asyncio.QueueFull:
++            try:
++                await asyncio.wait_for(self.send_entry(entry), timeout)
++            except (TimeoutError, asyncio.TimeoutError) as exc:
++                raise DuplexSessionError(
++                    "Duplex IPC queue is full", code="engine_backpressure", retryable=True
++                ) from exc
++
++    async def send_entry(self, entry: bytes) -> None:
++        """Wait for queue capacity or fail when the channel closes."""
++        while True:
++            try:
++                self.put_nowait(entry)
++                return
++            except asyncio.QueueFull:
++                self._space.clear()
++                await self._space.wait()
++
++    async def write(self) -> None:
++        """Drain admitted messages in FIFO order; run as the sole writer task.
++
++        Capacity is released before socket drain, so the active payload and
++        transport buffers are additional to the queue byte budget.
++        """
++        while True:
++            payload = await self.queue.get()
++            self.pending_bytes -= len(payload)
++            self._space.set()
++            self.writer.write(payload)
++            await self.writer.drain()
++
++    async def receive(self) -> Any:
++        """Decode the next value, retaining partial and trailing data across reads."""
++        while True:
++            for message in self.unpacker:
++                return message
++            chunk = await self.reader.read(_READ_BYTES)
++            if not chunk:
++                raise EOFError("Duplex IPC connection closed")
++            self.unpacker.feed(chunk)
++
++    def close(self, detail: str = "Duplex IPC connection closed") -> None:
++        """Reject new sends, wake capacity waiters, and close the socket transport."""
++        self._failure = self._failure or detail
++        self._space.set()
++        self.writer.close()
++
++
++def _new_unpacker() -> msgpack.Unpacker:
++    return msgpack.Unpacker(raw=False, strict_map_key=False, timestamp=3, max_buffer_size=_MAX_MESSAGE_BYTES)
++
++
++def _error(exc: Exception) -> dict[str, Any]:
++    return {
++        "message": str(exc),
++        "code": getattr(exc, "code", "engine_error"),
++        "retryable": getattr(exc, "retryable", False),
++        "session_id": getattr(exc, "session_id", None),
++    }
++
++
++def _worker(sock: socket.socket, model: str, options: dict[str, Any], factory: EngineFactory) -> None:
++    """Create a process group for the runtime and its children, then start its loop."""
++    os.setsid()
++    uvloop.run(_serve_worker(sock, model, options, factory))
++
++
++async def _serve_worker(sock: socket.socket, model: str, options: dict[str, Any], factory: EngineFactory) -> None:
++    """Initialize the runtime, send its startup result, and serve until shutdown.
++
++    Startup uses the blocking socket before handing it to asyncio. This scope
++    owns native runtime cleanup after the worker tasks have stopped.
++    """
++    runtime = None
++    channel = None
++    ready = False
++    try:
++        runtime = factory(model, options)
++        payload = msgspec.msgpack.encode((True, ProcessDuplexMetadata.from_runtime(runtime)))
++        if len(payload) > _MAX_MESSAGE_BYTES:
++            raise ValueError("Oversized duplex startup metadata")
++        sock.sendall(payload)
++        ready = True
++        sock.setblocking(False)
++        reader, writer = await asyncio.open_connection(sock=sock)
++        channel = _MessageSocket(reader, writer)
++        await _DuplexProcessWorker(runtime, channel).run()
++    except Exception:
++        logger.exception("Duplex engine process failed")
++        if not ready:
++            with suppress(OSError):
++                sock.sendall(msgspec.msgpack.encode((False, traceback.format_exc())))
++    finally:
++        if runtime is not None:
++            runtime.shutdown()
++        if channel is not None:
++            channel.close()
++            with suppress(ConnectionError):
++                await channel.writer.wait_closed()
++        sock.close()
++
++
++class _ProcessOutputBuffer(DuplexOutputBuffer):
++    """Native session buffer that forwards invalidations over the process boundary."""
++
++    def __init__(self, limits: DuplexSessionRuntimeConfig, notify: Callable[[str, int], None]) -> None:
++        super().__init__(
++            max_bytes=limits.max_pending_output_bytes_per_session,
++            max_events=limits.max_pending_output_events_per_session,
++        )
++        self._notify_invalidation = notify
++
++    def invalidate(self, response_id: str, through_epoch: int) -> None:
++        super().invalidate(response_id, through_epoch)
++        self._notify_invalidation(response_id, through_epoch)
++
++
++class _DuplexProcessWorker:
++    """Child-side session forwarding; owns buffers and supervised runtime tasks."""
++
++    def __init__(self, runtime: WorkerRuntime, channel: _MessageSocket) -> None:
++        self.runtime, self.engine, self.channel = runtime, runtime.engine, channel
++        self.loop = asyncio.get_running_loop()
++        self.buffers: dict[str, DuplexOutputBuffer] = {}
++        self.tasks: TaskGroup
++
++    async def run(self) -> None:
++        """Supervise worker tasks, cancelling siblings on failure or disconnect."""
++        async with anyio.create_task_group() as self.tasks:
++            self.tasks.start_soon(self.read_requests)
++            self.tasks.start_soon(self.pump_engine)
++            with suppress(ConnectionError):
++                await self.channel.write()
++            self.tasks.cancel_scope.cancel()
++
++    def notify_invalidation(self, session_id: str, response_id: str, through_epoch: int) -> None:
++        """Schedule an invalidation from the orchestrator thread onto the IPC loop.
++
++        Overflow closes the channel: losing an invalidation could let stale
++        audio reach the frontend.
++        """
++        entry = self.channel.entry(("invalidate", session_id, response_id, through_epoch))
++
++        def enqueue() -> None:
++            try:
++                self.channel.put_nowait(entry)
++            except DuplexSessionError:
++                return  # The channel closed before this callback ran.
++            except asyncio.QueueFull:
++                logger.error("Duplex IPC invalidation queue overflow")
++                self.channel.close("Duplex IPC invalidation queue overflow")
++
++        self.loop.call_soon_threadsafe(enqueue)
++
++    async def send_event(self, session_id: str, event: events.DuplexEvent) -> None:
++        await self.channel.send(("event", session_id, type(event).__name__, event))
++
++    async def pump_session(self, session_id: str, buffer: DuplexOutputBuffer) -> None:
++        """Forward valid buffered events until closure, then retire the buffer."""
++        try:
++            while (event := await buffer.get()) is not None:
++                if buffer.is_valid(event):
++                    await self.send_event(session_id, event)
++        finally:
++            self.buffers.pop(session_id, None)
++
++    async def pump_engine(self) -> None:
++        """Forward engine events, routing session closure through its output buffer."""
++        while True:
++            for message in await self.engine.get_outputs_async():
++                if not isinstance(message, DuplexSessionEventMessage):
++                    raise RuntimeError(f"Unexpected session-only engine output: {message!r}")
++                buffer = self.buffers.get(message.session_id)
++                if isinstance(message.event, SessionClosed) and buffer is not None:
++                    buffer.close(message.event)
++                else:
++                    await self.send_event(message.session_id, message.event)
++
++    async def control(self, request_id: int, operation: str, args: list[Any], kwargs: dict[str, Any]) -> None:
++        """Execute a control RPC and return its result or a structured error."""
++        try:
++            if operation == "open_session_async":
++                session_id = args[0]
++                args[1] = msgspec.convert(args[1], type=DuplexSessionConfig)
++                buffer = _ProcessOutputBuffer(
++                    self.engine.duplex_session_config, partial(self.notify_invalidation, session_id)
++                )
++                self.buffers[session_id] = buffer
++                self.tasks.start_soon(self.pump_session, session_id, buffer)
++                try:
++                    result = await self.engine.open_session_async(*args, output_buffer=buffer, **kwargs)
++                except BaseException:
++                    buffer.close()
++                    raise
++            elif operation == "check_health":
++                await self.runtime.check_health()
++                result = None
++            else:
++                result = await getattr(self.engine, operation)(*args, **kwargs)
++            await self.channel.send(("result", request_id, True, result))
++        except Exception as exc:
++            await self.channel.send(("result", request_id, False, _error(exc)))
++
++    async def read_requests(self) -> None:
++        """Dispatch commands in receive order and run control RPCs concurrently."""
++        with suppress(EOFError, ConnectionError):
++            while True:
++                request_id, operation, args, kwargs = await self.channel.receive()
++                if operation == "shutdown":
++                    break
++                if operation == "submit_command_async":
++                    session_id, name, data = args
++                    command: commands.DuplexCommand = msgspec.convert(data, type=_COMMAND_TYPES[name])
++                    try:
++                        await self.engine.submit_command_async(session_id, command)
++                    except Exception as exc:
++                        await self.send_event(
++                            session_id,
++                            error_event(
++                                getattr(exc, "code", "engine_error"),
++                                str(exc),
++                                event_id=getattr(command, "event_id", None),
++                            ),
++                        )
++                elif operation in _CONTROLS or operation == "check_health":
++                    self.tasks.start_soon(self.control, request_id, operation, args, kwargs)
++                else:
++                    raise ValueError(f"Unsupported duplex IPC operation: {operation}")
++        self.tasks.cancel_scope.cancel()
++
++
++class ProcessDuplexEngineClient:
++    """Session engine client; owns IPC and local delivery buffers, never handles.
++
++    Invalidation is applied before later events on the IPC stream. It cannot
++    revoke a frontend send already committed before the notification arrives.
++    """
++
++    supported_tasks: tuple[str, ...] = ()
++    input_processor = None
++
++    def __init__(self, model: str, options: dict[str, Any], *, factory: EngineFactory) -> None:
++        """Spawn the runtime and synchronously wait for startup metadata or failure."""
++        from vllm.v1.metrics.prometheus import setup_multiprocess_prometheus
++
++        if os.name != "posix":
++            raise ValueError("The process duplex backend requires a POSIX host")
++        if "PROMETHEUS_MULTIPROC_DIR" not in os.environ:
++            setup_multiprocess_prometheus()
++        self._pending: dict[int, asyncio.Future[Any]] = {}
++        self._ids = itertools.count()
++        self._buffers: dict[str, DuplexOutputBuffer] = {}
++        self._invalidated: dict[str, dict[str, int]] = {}
++        self._outputs: asyncio.Queue[DuplexSessionEventMessage] = asyncio.Queue(_QUEUE_SIZE)
++        self._failure: str | None = None
++        self._channel: _MessageSocket | None = None
++        self._start_task: asyncio.Task[None] | None = None
++        self._tasks: list[asyncio.Task[None]] = []
++        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
++        self._closed = False
++        self._unpacker = _new_unpacker()
++        self._socket, child = socket.socketpair()
++        self._socket.settimeout(float(options.get("init_timeout", 600)) + 30)
++        self._process = multiprocessing.get_context("spawn").Process(
++            target=_worker, args=(child, model, options, factory), name="duplex-engine"
++        )
++        try:
++            self._process.start()
++            child.close()
++            ok, facts = self._read_startup()
++            if not ok:
++                raise RuntimeError(f"Duplex engine process startup failed:\n{facts}")
++            self.metadata = msgspec.convert(facts, type=ProcessDuplexMetadata)
++            self.config_path = self.metadata.config_path
++            self.stage_configs = self.metadata.stage_configs
++            self.endpoint_restrictions = tuple(
++                EndpointRestriction(OmniServingCapability[name], reason)
++                for name, reason in self.metadata.endpoint_restrictions
++            )
++            self.duplex_session_config = self.metadata.duplex_session_config
++            self.duplex_capabilities = self.metadata.duplex_capabilities
++            self.num_stages = self.metadata.num_stages
++            self.duplex_frontend_group_count = self.metadata.frontend_group_count
++            self.duplex_frontend_max_sessions = self.metadata.frontend_max_sessions
++            self._socket.setblocking(False)
++            logger.info("Duplex process ready: frontend PID=%d engine PID=%d", os.getpid(), self._process.pid)
++        except BaseException:
++            child.close()
++            self.shutdown()
++            raise
++
++    def get_frontend_vllm_config(self) -> None:
++        """The worker owns stage configurations and generation processors."""
++        return None
++
++    def get_frontend_diffusion_od_config(self) -> None:
++        return None
++
++    def _read_startup(self) -> Any:
++        """Read the blocking startup reply, preserving trailing data for async reads."""
++        while True:
++            for message in self._unpacker:
++                return message
++            chunk = self._socket.recv(_READ_BYTES)
++            if not chunk:
++                raise RuntimeError("Duplex engine process exited during startup")
++            self._unpacker.feed(chunk)
++
++    def start(self) -> None:
++        """Lazily attach IPC tasks to the caller's running event loop."""
++        if self._start_task is None:
++            self._start_task = asyncio.create_task(self._connect())
++
++    async def _connect(self) -> None:
++        reader, writer = await asyncio.open_connection(sock=self._socket)
++        self._channel = _MessageSocket(reader, writer, self._unpacker)
++        self._tasks = [asyncio.create_task(self._channel.write()), asyncio.create_task(self._read())]
++        for task in self._tasks:
++            task.add_done_callback(self._transport_done)
++
++    def _transport_done(self, task: asyncio.Task[None]) -> None:
++        """Fan out transport failure and cancel the other IPC task."""
++        exc = None if task.cancelled() else task.exception()
++        if self._closed:
++            return
++        self._fail(str(exc or "IPC connection closed"))
++        for other in self._tasks:
++            if other is not task:
++                other.cancel()
++
++    def _fail(self, detail: str) -> None:
++        """Fail pending controls and close local buffers, waking their consumers."""
++        self._failure = detail
++        if self._channel is not None:
++            with suppress(RuntimeError):
++                self._channel.close(detail)
++        for future in self._pending.values():
++            if not future.done():
++                future.set_exception(DuplexSessionError(detail, code="engine_dead"))
++        for buffer in self._buffers.values():
++            buffer.close()
++        self._buffers.clear()
++        self._invalidated.clear()
++
++    async def _send(self, message: tuple[Any, ...]) -> None:
++        if self._closed or self._failure:
++            raise DuplexSessionError(self._failure or "engine closed", code="engine_dead")
++        self.start()
++        assert self._start_task is not None
++        await asyncio.shield(self._start_task)
++        assert self._channel is not None
++        await self._channel.send(message, timeout=30)
++
++    async def _rpc(self, operation: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
++        """Correlate a control reply with a bounded wait and retire its future.
++
++        A timeout or caller cancellation does not cancel work in the child;
++        late replies are ignored after the pending entry is removed.
++        """
++        request_id = next(self._ids)
++        future = asyncio.get_running_loop().create_future()
++        self._pending[request_id] = future
++        try:
++            await self._send((request_id, operation, args, kwargs))
++            try:
++                return await asyncio.wait_for(future, kwargs.get("timeout", 10))
++            except (TimeoutError, asyncio.TimeoutError) as exc:
++                raise DuplexSessionError(f"{operation} IPC timeout", code="timeout", retryable=True) from exc
++        finally:
++            self._pending.pop(request_id, None)
++            if not future.done():
++                future.cancel()
++            elif not future.cancelled():
++                future.exception()
++
++    async def open_session_async(
++        self,
++        session_id: str,
++        config: DuplexSessionConfig,
++        *,
++        output_buffer: DuplexOutputBuffer,
++        timeout: float | None = 60,
++    ) -> DuplexControlResultMessage:
++        """Register local output delivery before asking the worker to open a session."""
++        self._buffers[session_id] = output_buffer
++        try:
++            return await self._rpc("open_session_async", (session_id, config), {"timeout": timeout})
++        except BaseException:
++            self._buffers.pop(session_id, None)
++            self._invalidated.pop(session_id, None)
++            raise
++
++    async def close_session_async(
++        self, session_id: str, *, reason: str = "client_close", timeout: float | None = 10
++    ) -> DuplexControlResultMessage:
++        return await self._rpc("close_session_async", (session_id,), {"reason": reason, "timeout": timeout})
++
++    async def resume_session_async(
++        self,
++        session_id: str,
++        *,
++        expected_lease_generation: int,
++        control_id: str | None = None,
++        timeout: float | None = 10,
++    ) -> DuplexControlResultMessage:
++        return await self._rpc(
++            "resume_session_async",
++            (session_id,),
++            {"expected_lease_generation": expected_lease_generation, "control_id": control_id, "timeout": timeout},
++        )
++
++    async def touch_session_async(
++        self,
++        session_id: str,
++        *,
++        activity: str,
++        expected_lease_generation: int | None = None,
++        timeout: float | None = 10,
++    ) -> DuplexControlResultMessage:
++        return await self._rpc(
++            "touch_session_async",
++            (session_id,),
++            {"activity": activity, "expected_lease_generation": expected_lease_generation, "timeout": timeout},
++        )
++
++    async def submit_command_async(self, session_id: str, command: commands.DuplexCommand) -> None:
++        """Queue a command; worker-side rejection arrives as a session error event."""
++        await self._send((None, "submit_command_async", (session_id, type(command).__name__, command), {}))
++
++    async def check_health_async(self) -> None:
++        """Check native runtime health over IPC, beyond child-process liveness."""
++        if not self.is_alive():
++            raise EngineDeadError(self._failure or "Duplex engine process is not alive")
++        try:
++            await self._rpc("check_health", (), {})
++        except DuplexSessionError as exc:
++            raise EngineDeadError(str(exc)) from exc
++
++    def is_alive(self) -> bool:
++        return self._process.is_alive() and self._failure is None and not self._closed
++
++    async def get_outputs_async(self, timeout: float = 0.1) -> list[DuplexSessionEventMessage]:
++        """Poll lifecycle events for the frontend pump; session data uses local buffers."""
++        self.start()
++        assert self._start_task is not None
++        await asyncio.shield(self._start_task)
++        if not self.is_alive():
++            raise EngineDeadError(self._failure or "Duplex engine process exited")
++        try:
++            return [await asyncio.wait_for(self._outputs.get(), timeout)]
++        except (TimeoutError, asyncio.TimeoutError):
++            return []
++
++    async def _read(self) -> None:
++        """Resolve RPCs and apply invalidations and events in wire order.
++
++        Stale audio is discarded before local delivery. Session closure goes
++        through the frontend output pump; other events enter session buffers.
++        """
++        assert self._channel is not None
++        while True:
++            message = await self._channel.receive()
++            kind, *body = message
++            if kind == "result":
++                request_id, ok, value = body
++                future = self._pending.get(request_id)
++                if future is not None and not future.done():
++                    if not ok:
++                        future.set_exception(DuplexSessionError(value.pop("message"), **value))
++                    else:
++                        if value is not None:
++                            value = msgspec.convert(value, type=DuplexControlResultMessage)
++                        future.set_result(value)
++            elif kind == "invalidate":
++                session_id, response_id, epoch = body
++                if (buffer := self._buffers.get(session_id)) is not None:
++                    epochs = self._invalidated.setdefault(session_id, {})
++                    epochs[response_id] = max(epoch, epochs.get(response_id, -1))
++                    buffer.invalidate(response_id, epoch)
++            elif kind == "event":
++                session_id, name, data = body
++                event: events.DuplexEvent = msgspec.convert(data, type=_EVENT_TYPES[name])
++                buffer = self._buffers.get(session_id)
++                if isinstance(event, AudioDelta) and event.epoch is not None and event.response_id is not None:
++                    if event.epoch <= self._invalidated.get(session_id, {}).get(event.response_id, -1):
++                        continue
++                if isinstance(event, SessionClosed):
++                    self._buffers.pop(session_id, None)
++                    self._invalidated.pop(session_id, None)
++                    if buffer is not None:
++                        self._outputs.put_nowait(DuplexSessionEventMessage(session_id=session_id, event=event))
++                elif buffer is not None:
++                    try:
++                        buffer.put(event)
++                    except DuplexOutputOverflowError:
++                        self._overflow_session(session_id, buffer)
++                    if isinstance(event, ResponseDone) and event.response_id is not None:
++                        self._invalidated.get(session_id, {}).pop(event.response_id, None)
++            else:
++                raise RuntimeError(f"Unknown duplex IPC message: {kind}")
++
++    def _overflow_session(self, session_id: str, buffer: DuplexOutputBuffer) -> None:
++        """Close the overflowing frontend session and asynchronously release it in the worker."""
++        self._buffers.pop(session_id, None)
++        self._invalidated.pop(session_id, None)
++        with suppress(DuplexOutputOverflowError):
++            buffer.put(error_event("server_error", "Frontend pending output limit exceeded"))
++        self._outputs.put_nowait(
++            DuplexSessionEventMessage(
++                session_id=session_id, event=SessionClosed(session_id=session_id, reason="frontend_output_overflow")
++            )
++        )
++
++        async def release() -> None:
++            try:
++                await self.close_session_async(session_id, reason="frontend_output_overflow")
++            except DuplexSessionError:
++                logger.exception("Failed to release overflowed duplex session %s", session_id)
++
++        task = asyncio.create_task(release())
++        self._cleanup_tasks.add(task)
++        task.add_done_callback(self._cleanup_tasks.discard)
++
++    async def aclose(self) -> None:
++        """Request graceful worker cleanup for up to 30 seconds, then ensure termination."""
++        if self._closed:
++            return
++
++        async def graceful() -> None:
++            if self._cleanup_tasks:
++                await asyncio.gather(*self._cleanup_tasks, return_exceptions=True)
++            await self._send((None, "shutdown", (), {}))
++            while self._process.is_alive() and self._failure is None:
++                await asyncio.sleep(0.02)
++
++        try:
++            with suppress(TimeoutError, asyncio.TimeoutError, DuplexSessionError):
++                await asyncio.wait_for(graceful(), 30)
++        finally:
++            self.shutdown(timeout=0)
++
++    def shutdown(self, timeout: float | None = None) -> None:
++        """Idempotently close IPC and join the child, escalating to process-group signals."""
++        if self._closed:
++            return
++        self._closed = True
++        self._fail("shutdown")
++        for task in self._tasks:
++            task.cancel()
++        if self._start_task is not None:
++            self._start_task.cancel()
++        for task in self._cleanup_tasks:
++            task.cancel()
++        self._socket.close()
++        if self._process.pid is not None:
++            self._process.join(timeout=5 if timeout is None else timeout)
++            with suppress(ProcessLookupError):
++                os.killpg(self._process.pid, signal.SIGTERM)
++            self._process.join(timeout=5)
++            if self._process.is_alive():
++                # setsid may not have run if the child failed during import.
++                with suppress(ProcessLookupError):
++                    os.killpg(self._process.pid, signal.SIGKILL)
++                self._process.kill()
++                self._process.join(timeout=5)
++            from prometheus_client import multiprocess
++
++            multiprocess.mark_process_dead(self._process.pid)
+diff --git a/vllm_omni/engine/duplex/session/control.py b/vllm_omni/engine/duplex/session/control.py
+index bcc84e7..f6e55c6 100644
+--- a/vllm_omni/engine/duplex/session/control.py
++++ b/vllm_omni/engine/duplex/session/control.py
+@@ -120,6 +120,12 @@ class SessionControl:
+         if detector is None:
+             return [(event, None)]
+         audio = event.get("audio")
++        if isinstance(audio, bytes) and audio:
++            # #9705 hands the runner decoded bytes; this detector path takes base64 (no batcher here).
++            import pybase64 as _b64
++
++            audio = _b64.b64encode(audio).decode("ascii")
++            event = {**event, "audio": audio}
+         if not isinstance(audio, str) or not audio:
+             return [(event, None)]
+         fmt = event.get("format") if isinstance(event.get("format"), str) else "pcm_f32le"
+diff --git a/vllm_omni/engine/duplex/session/engine_session.py b/vllm_omni/engine/duplex/session/engine_session.py
+index bedc461..47240b5 100644
+--- a/vllm_omni/engine/duplex/session/engine_session.py
++++ b/vllm_omni/engine/duplex/session/engine_session.py
+@@ -77,6 +77,20 @@ def _copy_list(value: object) -> list[object] | None:
+     return [item for item in value]
+ 
+ 
++_ATOMIC_METRIC_TYPES = (int, float, str, bool, type(None))
++
++
++def _copy_metric_value(value: object) -> object:
++    """``copy.deepcopy`` for JSON-shaped stage metrics, without its per-object dispatch (a per-chunk cost)."""
++    if isinstance(value, _ATOMIC_METRIC_TYPES):
++        return value
++    if type(value) is list:
++        return [_copy_metric_value(item) for item in value]
++    if type(value) is dict:
++        return {key: _copy_metric_value(item) for key, item in value.items()}
++    return copy.deepcopy(value)
++
++
+ @dataclass
+ class InputBufferState:
+     commit_seq: int = 0
+@@ -98,6 +112,8 @@ class ResponseState:
+     #: their own ``response_id`` after the next turn opened a new response.
+     draining_response_by_request: dict[str, str] = field(default_factory=dict)
+     assistant_text_buffer: list[str] = field(default_factory=list)
++    #: ``len("".join(assistant_text_buffer))``, kept so audio marks need no join per chunk.
++    assistant_text_chars: int = 0
+     assistant_audio_text_marks: list[DuplexAssistantAudioTextMark] = field(default_factory=list)
+     pending_options: ResponseCreateOptions | None = None
+     active_config: DuplexSessionConfig | None = None
+@@ -202,6 +218,9 @@ class DuplexEngineSession:
+     _runtime_config: dict[str, object] = field(default_factory=dict, repr=False)
+     #: Bumped on every published session / runtime config change.
+     config_generation: int = 0
++    #: ``(config_generation, stage defaults, configured params)`` of the last
++    #: ``DuplexSessionManager.sampling_params_for`` call.
++    configured_sampling: tuple[int, tuple[object, ...], tuple[object, ...]] | None = field(default=None, repr=False)
+     #: Stage request ids reserved or submitted for this session, keyed by ``(stage_id, request_id)``.
+     request_resources: dict[tuple[int, str], DuplexRequestResource] = field(default_factory=dict, repr=False)
+     #: Highest fence accepted for a stage request (monotonic; reset of the append
+@@ -938,6 +957,12 @@ class DuplexEngineSession:
+             return content if isinstance(content, str) else ""
+         return "".join(self._response.assistant_text_buffer)
+ 
++
++    def assistant_transcript_chars(self, response_id: str | None = None) -> int:
++        """``len(assistant_transcript(response_id))`` without joining the active response's text."""
++        if response_id is not None and response_id != self.active_response_id:
++            return len(self.assistant_transcript(response_id))
++        return self._response.assistant_text_chars
+     def begin_response(self, *, turn_id: int | None = None) -> str:
+         if self._response_aggregator is not None:
+             self._log_response_aggregator()
+@@ -954,6 +979,7 @@ class DuplexEngineSession:
+         self._response.active_response_awaits_input_commit = self.turn_state == DuplexTurnState.USER_SPEAKING
+         self._response.last_response_id = response_id
+         self._response.assistant_text_buffer.clear()
++        self._response.assistant_text_chars = 0
+         self._response.assistant_audio_text_marks.clear()
+         self._clear_response_metrics()
+         self._playback.current = DuplexPlaybackCursor()
+@@ -1100,7 +1126,7 @@ class DuplexEngineSession:
+         if not snapshot:
+             return
+         if self.active_response_id is not None:
+-            self.accumulate_response_stage_metrics(snapshot)
++            self._fold_response_stage_metrics(snapshot)
+             return
+         self._pending_stage_metrics.append(snapshot)
+ 
+@@ -1108,14 +1134,19 @@ class DuplexEngineSession:
+         self,
+         stage_metrics: Mapping[Any, Any] | None,
+     ) -> dict[str, dict[str, object]]:
++        """Fold *stage_metrics* into the active response; return a copy of its totals."""
++        self._fold_response_stage_metrics(stage_metrics)
++        return _copy_metric_value(self._response.stage_metrics)  # type: ignore[return-value]
++
++    def _fold_response_stage_metrics(self, stage_metrics: Mapping[Any, Any] | None) -> None:
+         if self.active_response_id is None:
+-            return copy.deepcopy(self._response.stage_metrics)
++            return
+         if self._pending_stage_metrics:
+             pending, self._pending_stage_metrics = self._pending_stage_metrics, []
+             for held in pending:
+-                self.accumulate_response_stage_metrics(held)
++                self._fold_response_stage_metrics(held)
+         if not isinstance(stage_metrics, Mapping):
+-            return copy.deepcopy(self._response.stage_metrics)
++            return
+ 
+         additive_fields = (
+             "num_tokens_in",
+@@ -1190,9 +1221,7 @@ class DuplexEngineSession:
+ 
+             for name, value in raw_values.items():
+                 if name not in handled_fields:
+-                    current[str(name)] = copy.deepcopy(value)
+-
+-        return copy.deepcopy(self._response.stage_metrics)
++                    current[str(name)] = _copy_metric_value(value)
+ 
+     def accumulate_overlap_speech(self, duration_ms: int) -> int:
+         self._input.overlap_speech_ms += max(0, int(duration_ms))
+@@ -1206,6 +1235,7 @@ class DuplexEngineSession:
+     def append_assistant_text(self, text: str) -> None:
+         if text:
+             self._response.assistant_text_buffer.append(text)
++            self._response.assistant_text_chars += len(text)
+ 
+     def mark_audio_sent(
+         self,
+@@ -1514,6 +1544,7 @@ class DuplexEngineSession:
+                 )
+             self._discard_history_item_placeholder(f"item_{response_id}")
+         self._response.assistant_text_buffer.clear()
++        self._response.assistant_text_chars = 0
+         if not preserve_request:
+             self._response.active_request_id = None
+         self._response.active_response_id = None
+@@ -1905,6 +1936,7 @@ class DuplexEngineSession:
+         self.epoch += 1
+         self.sync_fence()
+         self._response.assistant_text_buffer.clear()
++        self._response.assistant_text_chars = 0
+         self._response.assistant_audio_text_marks.clear()
+         self._response.active_request_id = None
+         self._response.active_response_id = None
+diff --git a/vllm_omni/engine/duplex/session/helpers.py b/vllm_omni/engine/duplex/session/helpers.py
+index 0715529..e2fc6a6 100644
+--- a/vllm_omni/engine/duplex/session/helpers.py
++++ b/vllm_omni/engine/duplex/session/helpers.py
+@@ -14,15 +14,13 @@ Functions, not a component, because there is nothing here to own.
+ from __future__ import annotations
+ 
+ import asyncio
+-import binascii
+ from typing import TYPE_CHECKING
+ 
+-import pybase64 as base64
+-
+ from vllm_omni.engine.duplex.config import DuplexPlaybackCommitPolicy
+ from vllm_omni.engine.duplex.contracts import DuplexFence
+ from vllm_omni.engine.duplex.events import ErrorEvent, OverlapDecision, error_event
+ from vllm_omni.engine.duplex.plugin import payload_turn_id
++from vllm_omni.protocol.duplex import base64_decoded_size
+ 
+ if TYPE_CHECKING:
+     from collections.abc import Mapping
+@@ -111,10 +109,8 @@ def audio_payload_size_bytes(payload: Mapping[str, object]) -> int:
+     audio = payload.get("audio") or payload.get("data")
+     if not isinstance(audio, str):
+         return 0
+-    try:
+-        return len(base64.b64decode(audio, validate=True))
+-    except (ValueError, binascii.Error):
+-        return 0
++    # Measured, not decoded: by here the audio is base64 this process encoded.
++    return base64_decoded_size(audio) or 0
+ 
+ 
+ # --------------------------------------------------------------------------- #
+diff --git a/vllm_omni/engine/duplex/session/manager.py b/vllm_omni/engine/duplex/session/manager.py
+index 20c7bc0..b710a8d 100644
+--- a/vllm_omni/engine/duplex/session/manager.py
++++ b/vllm_omni/engine/duplex/session/manager.py
+@@ -485,6 +485,17 @@ class DuplexSessionManager:
+ 
+     def sampling_params_for(self, session: DuplexEngineSession) -> tuple[object, ...]:
+         defaults = tuple(self.stage_port.sampling_defaults())
++        # Asked for on every append: reuse the configured params until the
++        # runtime config generation or a stage's default object (compared by
++        # identity, so a replaced stage client counts) changes.
++        cached = session.configured_sampling
++        if (
++            cached is not None
++            and cached[0] == session.config_generation
++            and len(cached[1]) == len(defaults)
++            and all(held is default for held, default in zip(cached[1], defaults, strict=True))
++        ):
++            return cached[2]
+         configured = self.plugin.configure_sampling_params(
+             runtime_config=dict(session.runtime_config),
+             defaults=defaults,
+@@ -493,6 +504,7 @@ class DuplexSessionManager:
+             raise TypeError("duplex plugin must return sampling parameters as a tuple")
+         if len(configured) != len(defaults):
+             raise ValueError("duplex plugin must return one sampling parameter per stage")
++        session.configured_sampling = (session.config_generation, defaults, configured)
+         return configured
+ 
+     @staticmethod
+diff --git a/vllm_omni/engine/duplex/session/model_channel.py b/vllm_omni/engine/duplex/session/model_channel.py
+index b6fa73f..1adfd74 100644
+--- a/vllm_omni/engine/duplex/session/model_channel.py
++++ b/vllm_omni/engine/duplex/session/model_channel.py
+@@ -410,21 +410,26 @@ class ModelChannel:
+             prompt_payload: dict[str, object] = (
+                 {str(key): value for key, value in payload.items()} if isinstance(payload, Mapping) else {}
+             )
+-            prompt_session = {
+-                **request_context.session_config,
+-                "conversation": list(session.history),
+-                "modalities": list(session.response_config.modalities),
+-            }
+-            prompt_session.update(self._ctx.plugin.extra_prompt_config(request_context.runtime_config))
+-            prompt_session["stage_sampling_params"] = request_context.sampling_params
+-            append_plan = await self._ctx.plugin.prepare_append_plan(
+-                request_id=request_id,
+-                fence=fence,
+-                session_config=self._ctx.plugin.prepare_prompt_config(
++            # The history copy grows with the conversation: build it only for a plugin that reads it (#8405).
++            if getattr(self._ctx.plugin, "plans_from_session_config", True):
++                prompt_session = {
++                    **request_context.session_config,
++                    "conversation": list(session.history),
++                    "modalities": list(session.response_config.modalities),
++                }
++                prompt_session.update(self._ctx.plugin.extra_prompt_config(request_context.runtime_config))
++                prompt_session["stage_sampling_params"] = request_context.sampling_params
++                planned_session_config = self._ctx.plugin.prepare_prompt_config(
+                     prompt_session,
+                     state=self._ctx.model_state,
+                     payload=prompt_payload,
+-                ),
++                )
++            else:
++                planned_session_config = {}
++            append_plan = await self._ctx.plugin.prepare_append_plan(
++                request_id=request_id,
++                fence=fence,
++                session_config=planned_session_config,
+                 runtime_config=dict(request_context.runtime_config),
+                 seq=reservation.update.seq,
+                 turn_seq=reservation.update.turn_seq,
+@@ -634,12 +639,18 @@ class ModelChannel:
+         if not isinstance(metrics, StageRequestStats):
+             return None
+         event = metrics
+-        if event.stage_id is None:
+-            event = replace(event, stage_id=stage_id)
+-        if event.final_output_type is None:
+-            final_output_type = getattr(output, "final_output_type", None)
+-            if isinstance(final_output_type, str):
+-                event = replace(event, final_output_type=final_output_type)
++        final_output_type = event.final_output_type
++        if final_output_type is None:
++            output_type = getattr(output, "final_output_type", None)
++            if isinstance(output_type, str):
++                final_output_type = output_type
++        if event.stage_id is None or final_output_type is not event.final_output_type:
++            # One shallow copy (what ``dataclasses.replace`` made, twice): the
++            # orchestrator still owns *metrics* (#8405).
++            event = copy.copy(event)
++            if event.stage_id is None:
++                event.stage_id = stage_id
++            event.final_output_type = final_output_type
+         self._ctx.session.observe_stage_request_stats(stage_id, event)
+         try:
+             merged = OrchestratorAggregator._merge_stage_metric_event(None, event)
+@@ -1283,14 +1294,14 @@ class ModelChannel:
+                 return close_reason, emitted_response
+         target_id = draining_response_id if draining_response_id not in (None, session.active_response_id) else None
+         previous_sent_ms = session.playback_for_response(target_id).sent_ms
+-        text_chars_before_append = len(session.assistant_transcript(target_id))
++        text_chars_before_append = session.assistant_transcript_chars(target_id)
+         if isinstance(text, str) and text:
+             if target_id is not None:
+                 session.append_draining_assistant_text(target_id, text)
+             else:
+                 session.append_assistant_text(text)
+         duration_ms = model_result.get("audio_duration_ms")
+-        text_chars = len(session.assistant_transcript(target_id))
++        text_chars = session.assistant_transcript_chars(target_id)
+         mark_duration_ms = None
+         mark_text_chars: int | None = text_chars
+         if model_result.get("audio_text_mark") is False:
+diff --git a/vllm_omni/engine/duplex/session/overlap_policy.py b/vllm_omni/engine/duplex/session/overlap_policy.py
+index 0750ea3..f6b5eb6 100644
+--- a/vllm_omni/engine/duplex/session/overlap_policy.py
++++ b/vllm_omni/engine/duplex/session/overlap_policy.py
+@@ -21,6 +21,7 @@ import pybase64 as base64
+ 
+ from vllm_omni.engine.duplex.config import DuplexOverlapPolicy
+ from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
++from vllm_omni.protocol.duplex import base64_decoded_size
+ 
+ 
+ def decide(
+@@ -297,11 +298,9 @@ def input_audio_duration_ms(event: dict[str, object], payload: dict[str, object]
+     sample_rate_hz = payload.get("sample_rate_hz")
+     audio = payload.get("audio")
+     if fmt == "pcm_f32le" and isinstance(sample_rate_hz, int) and sample_rate_hz > 0 and isinstance(audio, str):
+-        try:
+-            raw = base64.b64decode(audio, validate=True)
+-        except (binascii.Error, ValueError):
+-            return 0
+-        return int((len(raw) // 4) * 1000 / sample_rate_hz)
++        # Measured, not decoded: the runner's segments are base64 this process encoded.
++        size = base64_decoded_size(audio) or 0
++        return int((size // 4) * 1000 / sample_rate_hz)
+     return 0
+ 
+ 
+diff --git a/vllm_omni/engine/duplex/session/runner.py b/vllm_omni/engine/duplex/session/runner.py
+index 7013336..092b29f 100644
+--- a/vllm_omni/engine/duplex/session/runner.py
++++ b/vllm_omni/engine/duplex/session/runner.py
+@@ -24,12 +24,14 @@ import asyncio
+ import sys
+ import time
+ import uuid
++from collections import deque
+ from collections.abc import Awaitable, Callable, Mapping
+ from contextlib import ExitStack
+ from copy import deepcopy
+ from dataclasses import dataclass, field
+-from typing import TYPE_CHECKING, TypeVar
++from typing import TYPE_CHECKING, TypeVar, cast
+ 
++import pybase64 as base64
+ from vllm.logger import init_logger
+ 
+ from vllm_omni.engine.duplex.commands import (
+@@ -118,7 +120,7 @@ from vllm_omni.engine.duplex.turn_detection import (
+     TurnDetectionResult,
+ )
+ from vllm_omni.metrics.stats import StageRequestStats
+-from vllm_omni.protocol.duplex import convert_input_audio_with_rate
++from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
+ 
+ if TYPE_CHECKING:
+     from vllm.config import ModelConfig
+@@ -221,6 +223,14 @@ class DuplexSessionRunner:
+         self.model_state: DuplexModelSessionState = session.model_state
+         self.tasks = DuplexSessionTasks()
+         self._mailbox: asyncio.Queue[DuplexCommand | StageOutput | _Internal] = asyncio.Queue()
++        #: Mailbox items the worker has taken, and whether it is handling one.
++        self._taken = 0
++        self._handling = False
++        #: Stage metrics snapshots waiting to be folded, each tagged with the
++        #: number of mailbox items put before it; it folds once that many are
++        #: handled, as if it were a mailbox item, without a worker wakeup (#8405).
++        self._deferred_stage_metrics: deque[tuple[int, dict[str, dict[str, object]]]] = deque()
++        self._stage_metrics_fold_requested = False
+         # Audio awaiting mailbox dispatch or offloaded decoding is real input
+         # too, even before it reaches the PCM buffer. Continuations must not
+         # insert a synthetic frame ahead of that already-received audio.
+@@ -393,7 +403,31 @@ class DuplexSessionRunner:
+         snapshot = self.model.stage_metrics_snapshot(stage_id, metrics, output)
+         if snapshot is None or self.run.closing or self.session.state == DuplexSessionState.CLOSED:
+             return
+-        self._mailbox.put_nowait(_Internal("stage_metrics", {"stage_metrics": snapshot}))
++        # Ordered with the mailbox as if it were an item put now (see
++        # _deferred_stage_metrics), but without waking the worker for it.
++        tag = self._taken + self._mailbox.qsize()
++        self._deferred_stage_metrics.append((tag, snapshot))
++        if tag == self._taken and not self._handling and not self._stage_metrics_fold_requested:
++            # The worker is idle: nothing else will reach this snapshot's turn.
++            self._stage_metrics_fold_requested = True
++            asyncio.get_running_loop().call_soon(self._fold_idle_stage_metrics)
++
++    def _fold_idle_stage_metrics(self) -> None:
++        self._stage_metrics_fold_requested = False
++        if self._worker_stopped or self._handling:
++            return
++        self._fold_deferred_stage_metrics()
++
++    def _fold_deferred_stage_metrics(self) -> None:
++        """Fold every snapshot put before the mailbox item the worker takes next."""
++        deferred = self._deferred_stage_metrics
++        while deferred and deferred[0][0] <= self._taken:
++            _, snapshot = deferred.popleft()
++            try:
++                self.session.stash_stage_metrics(snapshot)
++            except Exception as exc:
++                logger.exception("Duplex session %s failed folding stage metrics: %s", self.session.session_id, exc)
++                self._emit_error("internal_error", str(exc))
+ 
+     def on_stage_failure(self, stage_id: int, exc: BaseException, *, request_id: str | None = None) -> None:
+         """A stage rejected this session's request: fail the owning response.
+@@ -560,7 +594,13 @@ class DuplexSessionRunner:
+ 
+     async def _run(self) -> None:
+         while not self._worker_stopped:
++            # Snapshots stashed while the previous item ran, then (after the
++            # wait) those stashed while the worker was parked.
++            self._fold_deferred_stage_metrics()
+             item = await self._mailbox.get()
++            self._fold_deferred_stage_metrics()
++            self._taken += 1
++            self._handling = True
+             try:
+                 await self._handle_item(item)
+             except asyncio.CancelledError:
+@@ -576,6 +616,7 @@ class DuplexSessionRunner:
+                     event_id=event_id if isinstance(event_id, str) and event_id else None,
+                 )
+             finally:
++                self._handling = False
+                 if isinstance(item, AppendAudio):
+                     self._pending_input_appends -= 1
+                     if self._pending_input_appends == 0 and self._deferred_silence is not None:
+@@ -739,7 +780,7 @@ class DuplexSessionRunner:
+             admission = len(command.audio) + sum(len(frame) for frame in command.video_frames)
+             with ExitStack() as reservation:
+                 reservation.callback(session.release_input_bytes, admission, queued=True)
+-                await self._on_append_audio(command.payload(), release_queued_input=reservation.close)
++                await self._on_append_audio(command.payload(encode_audio=False), release_queued_input=reservation.close)
+         elif isinstance(command, AppendText):
+             session.mark_user_input_activity()
+             self._emit_error(
+@@ -1224,7 +1265,9 @@ class DuplexSessionRunner:
+             if isinstance(video_frames_raw, list)
+             else []
+         )
+-        has_audio = isinstance(audio, str) and bool(audio)
++        # A client append arrives as the decoded bytes (``payload(encode_audio=False)``);
++        # internal payloads carry base64.
++        has_audio = isinstance(audio, str | bytes) and bool(audio)
+         has_video = bool(video_frames)
+         modality_error = session.capabilities.validate_append_modalities(has_audio=has_audio, has_video=has_video)
+         if modality_error is not None:
+@@ -1239,7 +1282,8 @@ class DuplexSessionRunner:
+                 value = event.get(key)
+                 if isinstance(value, str) and value.strip().lower() in {"barge_in", "interrupt", "cancel"}:
+                     event.pop(key, None)
+-        fmt = event.get("format") if isinstance(event.get("format"), str) else "pcm16"
++        fmt_raw = event.get("format")
++        fmt = fmt_raw if isinstance(fmt_raw, str) else "pcm16"
+         sr_raw = event.get("sample_rate_hz") or event.get("sample_rate")
+         sample_rate_hz = sr_raw if isinstance(sr_raw, int | float) else 16000
+         client_force_listen = bool(event.get("force_listen", False))
+@@ -1256,26 +1300,37 @@ class DuplexSessionRunner:
+             event["video_frames"] = video_frames
+             detected = [(event, None)]
+         else:
+-            try:
+-                converted: tuple[object, object, int | float | None] = await self.offload(
+-                    convert_input_audio_with_rate,
+-                    audio,
+-                    fmt,
+-                    sample_rate_hz=sample_rate_hz,
+-                )
+-            except ValueError as exc:
+-                self._emit_error("bad_event", str(exc))
+-                return
+-            audio, fmt, converted_rate = converted
+-            if converted_rate is not None:
+-                sample_rate_hz = converted_rate
+-            if isinstance(fmt, str) and fmt.lower() in {"pcm16", "pcm_s16le", "s16le"}:
+-                self._emit_error("bad_audio", "input_audio_buffer.append pcm16 audio could not be decoded")
+-                return
++            # The front end already decodes appends to pcm_f32le, where conversion is a
++            # no-op; only pcm16 / G.711 still left as such goes to the pool to convert.
++            if fmt.lower() in CONVERTIBLE_INPUT_FORMATS:
++                if isinstance(audio, bytes):
++                    audio = base64.b64encode(audio).decode("ascii")
++                try:
++                    converted: tuple[object, object, int | float | None] = await self.offload(
++                        convert_input_audio_with_rate,
++                        audio,
++                        fmt,
++                        sample_rate_hz=sample_rate_hz,
++                    )
++                except ValueError as exc:
++                    self._emit_error("bad_event", str(exc))
++                    return
++                audio, converted_fmt, converted_rate = converted
++                fmt = cast("str", converted_fmt)  # a str format comes back as a str
++                if converted_rate is not None:
++                    sample_rate_hz = converted_rate
++                if isinstance(fmt, str) and fmt.lower() in {"pcm16", "pcm_s16le", "s16le"}:
++                    self._emit_error("bad_audio", "input_audio_buffer.append pcm16 audio could not be decoded")
++                    return
+             event["audio"] = audio
+             event["format"] = fmt
+             event["sample_rate_hz"] = sample_rate_hz
+             detected = await self.control.run_turn_detection(event)
++            for segment, _ in detected:
++                # Turn detection hands back base64 segments; audio it did not split
++                # (no detector) is still the decoded bytes, encoded here for the plugin.
++                if isinstance(segment.get("audio"), bytes):
++                    segment["audio"] = base64.b64encode(segment["audio"]).decode("ascii")
+         with ExitStack() as unprocessed:
+             releases: list[Callable[[], None] | None] = [None] * len(detected)
+             charges = [0] * len(detected)
+diff --git a/vllm_omni/engine/duplex_omni_engine.py b/vllm_omni/engine/duplex_omni_engine.py
+index 14f7bcf..90dde43 100644
+--- a/vllm_omni/engine/duplex_omni_engine.py
++++ b/vllm_omni/engine/duplex_omni_engine.py
+@@ -325,21 +325,32 @@ class DuplexOmniEngine(AsyncOmniEngine):
+             ),
+         )
+ 
+-    def _submit_command(self, session_id: str, command: DuplexCommand) -> None:
+-        """One-way: enqueue a session command in caller order (blocks only on queue backpressure)."""
++    def _submit_command(self, message: DuplexSessionCommandMessage, *, block: bool = True) -> None:
++        """Enqueue a command; propagate nonblocking queue.Full, or map a blocking timeout to backpressure."""
+         if not self.is_alive():
+-            raise DuplexSessionError("engine is not alive", code="engine_dead", session_id=session_id)
+-        message = DuplexSessionCommandMessage(session_id=session_id, command=command)
++            raise DuplexSessionError("engine is not alive", code="engine_dead", session_id=message.session_id)
+         try:
+-            self.request_queue.sync_q.put(message, timeout=_COMMAND_PUT_TIMEOUT_S)
++            self.request_queue.sync_q.put(message, block=block, timeout=_COMMAND_PUT_TIMEOUT_S if block else None)
+         except queue.Full as exc:
++            if not block:
++                raise
+             raise DuplexSessionError(
+-                "engine request queue is full", code="engine_backpressure", retryable=True, session_id=session_id
++                "engine request queue is full",
++                code="engine_backpressure",
++                retryable=True,
++                session_id=message.session_id,
+             ) from exc
+ 
+     async def submit_command_async(self, session_id: str, command: DuplexCommand) -> None:
++        message = DuplexSessionCommandMessage(session_id=session_id, command=command)
++        try:
++            self._submit_command(message, block=False)
++            return
++        except queue.Full:
++            # Wait for capacity off the event loop, retaining the existing timeout.
++            pass
+         loop = asyncio.get_running_loop()
+-        await loop.run_in_executor(None, lambda: self._submit_command(session_id, command))
++        await loop.run_in_executor(None, self._submit_command, message)
+ 
+ 
+ __all__ = ["DuplexOmniEngine"]
+diff --git a/vllm_omni/engine/orchestrator.py b/vllm_omni/engine/orchestrator.py
+index 126cf3e..abf5819 100644
+--- a/vllm_omni/engine/orchestrator.py
++++ b/vllm_omni/engine/orchestrator.py
+@@ -158,9 +158,13 @@ def build_engine_core_request_from_tokens(
+     sampling_params = None
+     pooling_params = None
+     if isinstance(params, SamplingParams):
+-        sampling_params = params.clone()
++        # Clone (a deep copy, built per appended chunk) only to adjust a field;
++        # the request is serialized to the stage and nothing mutates its params.
++        sampling_params = params
+         if model_config is not None:
+             remaining = model_config.max_model_len - len(prompt_token_ids)
++            if params.max_tokens is None or params.min_tokens > remaining:
++                sampling_params = params.clone()
+             if sampling_params.max_tokens is None:
+                 sampling_params.max_tokens = remaining
+             # ``check_stop`` returns early while ``min_tokens`` is unmet, so a
+diff --git a/vllm_omni/entrypoints/async_omni_base.py b/vllm_omni/entrypoints/async_omni_base.py
+index 359659f..ed61e07 100644
+--- a/vllm_omni/entrypoints/async_omni_base.py
++++ b/vllm_omni/entrypoints/async_omni_base.py
+@@ -107,11 +107,7 @@ class AsyncOmniBase(OmniBase):
+ 
+     def __init__(self, *args: Any, model: str = "", **kwargs: Any) -> None:
+         OmniBase.__init__(self, model=model, **kwargs)
+-        self.final_output_task: asyncio.Task | None = None
+-        self.event_resolver = AsyncEventResolver(orchestrator=self)
+-        self.config_path = self.engine.config_path
+-        self.input_processor = self.engine.input_processor
+-        self.endpoint_restrictions = self.engine.endpoint_restrictions
++        self._initialize_async_frontend()
+ 
+         stage_index = self._get_comprehension_stage_index()
+         if stage_index is None:
+@@ -126,6 +122,15 @@ class AsyncOmniBase(OmniBase):
+                 renderer = renderer_from_config(vllm_config)
+             self.io_processor = get_io_processor(vllm_config, renderer, io_processor_plugin)
+ 
++    def _initialize_async_frontend(self) -> None:
++        """Attach engine metadata and the shared output pump without renderers."""
++        self.final_output_task: asyncio.Task | None = None
++        self.event_resolver = AsyncEventResolver(orchestrator=self)
++        self.config_path = self.engine.config_path
++        self.input_processor = self.engine.input_processor
++        self.endpoint_restrictions = self.engine.endpoint_restrictions
++        self.io_processor = None
++
+     # ==================== Subclass seam ====================
+ 
+     def _route_engine_message(self, msg: Any) -> bool:
+@@ -187,7 +192,10 @@ class AsyncOmniBase(OmniBase):
+ 
+     @property
+     def vllm_config(self):
+-        """Return the vLLM config for the comprehension stage when present."""
++        """Return engine-provided frontend config, or select a local stage's config."""
++        get_config = getattr(self.engine, "get_frontend_vllm_config", None)
++        if get_config is not None:
++            return get_config()
+         stage_index = self._get_comprehension_stage_index()
+         if stage_index is None:
+             return None
+@@ -198,7 +206,10 @@ class AsyncOmniBase(OmniBase):
+         return self.vllm_config
+ 
+     def get_diffusion_od_config(self) -> Any | None:
+-        """Return the diffusion-stage config when the pipeline has one."""
++        """Return engine-provided frontend config, or inspect local diffusion clients."""
++        get_config = getattr(self.engine, "get_frontend_diffusion_od_config", None)
++        if get_config is not None:
++            return get_config()
+         saw_diffusion_stage = any(stage_config.stage_type == "diffusion" for stage_config in self.engine.stage_configs)
+         for stage_client in self.engine.stage_clients:
+             if getattr(stage_client, "stage_type", None) != "diffusion":
+@@ -603,8 +614,12 @@ class AsyncOmniBase(OmniBase):
+ 
+     # The async entrypoints expose the synchronous base health check as an awaitable.
+     async def check_health(self) -> None:  # type: ignore[override]
+-        """Check engine health by verifying the Orchestrator process is alive."""
+-        OmniBase.check_health(self)
++        """Use an engine's async health check, or inspect its local stage pools."""
++        check_health = getattr(self.engine, "check_health_async", None)
++        if check_health is not None:
++            await check_health()
++        else:
++            OmniBase.check_health(self)
+ 
+     # ==================== Shutdown ====================
+ 
+diff --git a/vllm_omni/entrypoints/cli/serve.py b/vllm_omni/entrypoints/cli/serve.py
+index 4d380f2..52b5b84 100644
+--- a/vllm_omni/entrypoints/cli/serve.py
++++ b/vllm_omni/entrypoints/cli/serve.py
+@@ -422,6 +422,11 @@ class OmniServeCommand(CLISubcommand):
+             default=None,
+             help="Path to a deploy config YAML (new format with stages/engine_args).",
+         )
++        omni_config_group.add_argument(
++            "--duplex-engine-backend-as-process",
++            action="store_true",
++            help="Run the duplex runtime in a separate process to isolate the frontend GIL; serves sessions only.",
++        )
+         omni_config_group.add_argument(
+             "--strategy-config",
+             type=str,
+diff --git a/vllm_omni/entrypoints/duplex/audio_encoding.py b/vllm_omni/entrypoints/duplex/audio_encoding.py
+index f790b02..3833a7e 100644
+--- a/vllm_omni/entrypoints/duplex/audio_encoding.py
++++ b/vllm_omni/entrypoints/duplex/audio_encoding.py
+@@ -5,11 +5,54 @@
+ 
+ from __future__ import annotations
+ 
++import struct
++from collections.abc import Callable
++
+ import numpy as np
++import pybase64 as base64
+ from vllm.logger import init_logger
+ 
+ logger = init_logger(__name__)
+ 
++# The largest float32 below 2**31: where x * 2**31 saturates the int32 range.
++_FLOAT32_BELOW_2_31 = float(np.nextafter(np.float32(2.0**31), np.float32(0.0)))
++
++
++def _pcm16_int32_high(samples: np.ndarray) -> np.ndarray:
++    """libsndfile 1.2: round ``x * 2**31`` half to even into an int32, keep its high 16 bits."""
++    # Scaling by a power of two is exact, so rint rounds the value libsndfile rounds.
++    scaled = samples * np.float32(2.0**31)
++    np.clip(scaled, -(2.0**31), _FLOAT32_BELOW_2_31, out=scaled)
++    return (np.rint(scaled, out=scaled).astype(np.int32) >> 16).astype("<i2")
++
++
++def _pcm16_rint(scale: float) -> Callable[[np.ndarray], np.ndarray]:
++    """Older libsndfile builds: clip ``x * scale`` to int16 and round it half to even (``lrintf``)."""
++
++    def quantize(samples: np.ndarray) -> np.ndarray:
++        scaled = samples * np.float32(scale)
++        np.clip(scaled, -32768.0, 32767.0, out=scaled)
++        return np.rint(scaled, out=scaled).astype("<i2")
++
++    return quantize
++
++
++def _pcm16_floor_f64(samples: np.ndarray) -> np.ndarray:
++    """``AudioMixin``'s own RAW writer: ``floor(x * 32768)`` in float64, clipped to int16."""
++    return np.clip(np.floor(samples.astype(np.float64) * 32768.0), -32768, 32767).astype("<i2")
++
++
++# Float-to-PCM_16 quantizers that libsndfile builds and AudioMixin's RAW writer
++# have used; calibration picks the one that reproduces the fallback's bytes.
++_PCM16_QUANTIZERS: dict[str, Callable[[np.ndarray], np.ndarray]] = {
++    "int32_high": _pcm16_int32_high,
++    "rint_32768": _pcm16_rint(32768.0),
++    "rint_32767": _pcm16_rint(32767.0),
++    "floor_f64": _pcm16_floor_f64,
++}
++# (format, sample rate) -> the calibrated quantizer's name, or None.
++_pcm16_mode_by_key: dict[tuple[str, int], str | None] = {}
++
+ 
+ def encode_audio(
+     audio_data: object,
+@@ -20,36 +63,138 @@ def encode_audio(
+     """Encode a model audio tensor/array into base64 in ``response_format``.
+ 
+     Moved from the serving runtime bridge; uses the shared ``AudioMixin``
+-    encoder directly instead of going through the chat service.
++    encoder directly instead of going through the chat service. PCM and WAV
++    at normal speed are written with numpy instead, once a probe showed that
++    this gives soundfile's exact bytes for the format and rate.
+     """
+     if audio_data is None:
+         return None
+     try:
+         import torch
+ 
+-        from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+-        from vllm_omni.entrypoints.openai.protocol.audio import CreateAudio
+-
+         if isinstance(audio_data, torch.Tensor):
+             audio_tensor = audio_data.detach().cpu().float().numpy()
+         else:
+             audio_tensor = np.asarray(audio_data, dtype=np.float32)
+         if audio_tensor.ndim > 1:
+             audio_tensor = audio_tensor.reshape(-1)
+-        audio_response = AudioMixin().create_audio(
+-            CreateAudio(
+-                audio_tensor=audio_tensor,
+-                sample_rate=sample_rate_hz,
+-                response_format=response_format,
+-                speed=float(speed) if isinstance(speed, int | float) and speed > 0 else 1.0,
+-                stream_format="audio",
+-                base64_encode=True,
+-            )
+-        )
+-        return str(audio_response.audio_data)
++        speed_value = float(speed) if isinstance(speed, int | float) and speed > 0 else 1.0
++        if speed_value == 1.0 and audio_tensor.ndim == 1 and audio_tensor.size > 0 and isinstance(sample_rate_hz, int):
++            fmt = response_format.lower()
++            mode = _pcm16_mode(fmt, sample_rate_hz) if fmt in ("pcm", "wav") else None
++            if mode is not None:
++                encoded = _encode_pcm16(audio_tensor, sample_rate_hz, fmt, mode)
++                if encoded is not None:
++                    return encoded
++        return _encode_with_soundfile(audio_tensor, sample_rate_hz, response_format, speed_value)
+     except Exception:
+         logger.exception("Failed to encode duplex data-plane audio output")
+         return None
+ 
+ 
++def _encode_with_soundfile(audio_tensor: np.ndarray, sample_rate_hz: int, response_format: str, speed: float) -> str:
++    from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
++    from vllm_omni.entrypoints.openai.protocol.audio import CreateAudio
++
++    audio_response = AudioMixin().create_audio(
++        CreateAudio(
++            audio_tensor=audio_tensor,
++            sample_rate=sample_rate_hz,
++            response_format=response_format,
++            speed=speed,
++            stream_format="audio",
++            base64_encode=True,
++        )
++    )
++    return str(audio_response.audio_data)
++
++
++def _encode_pcm16(audio: np.ndarray, sample_rate_hz: int, fmt: str, mode: str) -> str | None:
++    """Base64 of soundfile's PCM_16 bytes for *audio* under quantizer *mode*; ``None`` if a sample is not finite."""
++    if not np.isfinite(audio.sum()):
++        return None
++    data = _PCM16_QUANTIZERS[mode](audio.astype(np.float32, copy=False)).tobytes()
++    if fmt == "wav":
++        data = _wav_pcm16_mono_header(sample_rate_hz, len(data)) + data
++    return base64.b64encode(data).decode("utf-8")
++
++
++def _wav_pcm16_mono_header(sample_rate_hz: int, data_bytes: int) -> bytes:
++    return struct.pack(
++        "<4sI4s4sIHHIIHH4sI",
++        b"RIFF",
++        36 + data_bytes,
++        b"WAVE",
++        b"fmt ",
++        16,
++        1,  # WAVE_FORMAT_PCM
++        1,  # mono
++        sample_rate_hz,
++        sample_rate_hz * 2,
++        2,
++        16,
++        b"data",
++        data_bytes,
++    )
++
++
++def _pcm16_mode(fmt: str, sample_rate_hz: int) -> str | None:
++    key = (fmt, sample_rate_hz)
++    if key not in _pcm16_mode_by_key:
++        _pcm16_mode_by_key[key] = _calibrate_pcm16(fmt, sample_rate_hz)
++    return _pcm16_mode_by_key[key]
++
++
++def _calibration_probe() -> np.ndarray:
++    """Samples around every edge of the conversion: clipping, rounding ties, tiny and random values."""
++    edges = [0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 1.5, -1.5, 2.0, -2.0, 1e5, -1e5, 1e-6, -1e-6, 1e-40, -1e-40]
++    edges += [np.nextafter(np.float32(1.0), np.float32(2.0)), np.nextafter(np.float32(-1.0), np.float32(-2.0))]
++    edges += [np.nextafter(np.float32(1.0), np.float32(0.0)), np.nextafter(np.float32(-1.0), np.float32(0.0))]
++    # Where x * 2**31 rounds to 0 or to +-1 in the int32, and normal-but-tiny
++    # values a decay tail can leave.
++    half = np.float32(2.0**-32)
++    edges += [np.nextafter(half, np.float32(0.0)), half, np.nextafter(half, np.float32(1.0)), -half]
++    edges += [np.nextafter(-half, np.float32(-1.0)), 1e-37, -1e-37, 1e-20, -1e-20]
++    for scale in (32767.0, 32768.0):
++        for steps in (0.5, 1.5, 2.5, 100.5, 32766.5, 32767.5):
++            edges += [steps / scale, -steps / scale]
++    # One float32 ulp outside whole int16 steps: rounding x * 2**31 into the
++    # int32 carries these to the step, a plain floor(x * 32768) does not.
++    for steps in (1, 2, 17, 63, 64, 82, 127):
++        step = np.float32(steps / 32768.0)
++        edges += [np.nextafter(step, np.float32(0.0)), np.nextafter(-step, np.float32(-1.0))]
++    rng = np.random.default_rng(0)
++    return np.concatenate(
++        [
++            np.asarray(edges, dtype=np.float32),
++            (rng.standard_normal(1500) * 0.3).astype(np.float32),
++            rng.uniform(-1.2, 1.2, 1500).astype(np.float32),
++        ]
++    )
++
++
++def _calibrate_pcm16(fmt: str, sample_rate_hz: int) -> str | None:
++    """The quantizer that makes ``_encode_pcm16`` equal soundfile's output for *fmt* at this rate, if any."""
++    probe = _calibration_probe()
++    # Three lengths, so the WAV header's size fields are checked too.
++    probes = (probe, probe[:1001], probe[:1])
++    try:
++        expected = [_encode_with_soundfile(samples, sample_rate_hz, fmt, 1.0) for samples in probes]
++    except Exception:
++        logger.info(
++            "Duplex %s audio at %s Hz: soundfile rejected the probe; encoding stays on soundfile", fmt, sample_rate_hz
++        )
++        return None
++    for mode in _PCM16_QUANTIZERS:
++        encoded = [_encode_pcm16(samples, sample_rate_hz, fmt, mode) for samples in probes]
++        if encoded == expected:
++            return mode
++    logger.info(
++        "Duplex %s audio at %s Hz: numpy PCM_16 differs from soundfile; encoding stays on soundfile",
++        fmt,
++        sample_rate_hz,
++    )
++    return None
++
++
+ __all__ = ["encode_audio"]
+diff --git a/vllm_omni/entrypoints/duplex/session_attachment.py b/vllm_omni/entrypoints/duplex/session_attachment.py
+index e0c28f2..f27f994 100644
+--- a/vllm_omni/entrypoints/duplex/session_attachment.py
++++ b/vllm_omni/entrypoints/duplex/session_attachment.py
+@@ -71,10 +71,32 @@ class JournalEntry:
+     created_monotonic: float
+     encoded_bytes: int
+     payload: Mapping[str, object] = field(repr=False)
++    #: ``payload`` as the websocket sends it (compact JSON, UTF-8 unescaped).
++    encoded_text: str = field(default="", repr=False, compare=False)
+ 
+     def __post_init__(self) -> None:
+         object.__setattr__(self, "payload", MappingProxyType(dict(self.payload)))
+ 
++    def wire_payload(self) -> dict[str, object]:
++        """A fresh copy of the payload that carries its encoding for the transport (#8405)."""
++        if not self.encoded_text:
++            return dict(self.payload)
++        return EncodedEventPayload(self.payload, encoded_text=self.encoded_text)
++
++
++class EncodedEventPayload(dict):
++    """An event payload with its wire JSON (``json.dumps`` with Starlette's ``send_json`` settings).
++
++    The journal encodes every event to count its bytes; the websocket sends
++    that text instead of encoding the often audio-sized payload again.
++    """
++
++    __slots__ = ("encoded_text",)
++
++    def __init__(self, payload: Mapping[str, object], *, encoded_text: str) -> None:
++        super().__init__(payload)
++        self.encoded_text = encoded_text
++
+ 
+ class DuplexEventJournal:
+     def __init__(
+@@ -116,13 +138,12 @@ class DuplexEventJournal:
+         sequence = self._next_sequence
+         sequenced_payload = dict(payload)
+         sequenced_payload["server_event_seq"] = sequence
+-        encoded_bytes = len(
+-            json.dumps(
+-                sequenced_payload,
+-                separators=(",", ":"),
+-                ensure_ascii=False,
+-            ).encode("utf-8")
++        encoded_text = json.dumps(
++            sequenced_payload,
++            separators=(",", ":"),
++            ensure_ascii=False,
+         )
++        encoded_bytes = len(encoded_text.encode("utf-8"))
+         if self._retained_bytes + encoded_bytes > self._max_bytes:
+             self._overflowed = True
+             raise DuplexJournalOverflowError(
+@@ -133,6 +154,7 @@ class DuplexEventJournal:
+             created_monotonic=self._clock(),
+             encoded_bytes=encoded_bytes,
+             payload=sequenced_payload,
++            encoded_text=encoded_text,
+         )
+         self._entries.append(entry)
+         self._retained_bytes += encoded_bytes
+@@ -319,7 +341,7 @@ class DuplexSessionAttachmentRegistry:
+                         return None
+                     entry = state.journal.record(payload) if journal else None
+                     attachment = state.attachment
+-                    wire_payload = dict(entry.payload) if entry is not None else dict(payload)
++                    wire_payload = entry.wire_payload() if entry is not None else dict(payload)
+             if entry is not None and on_accepted is not None:
+                 on_accepted()
+             if attachment is not None:
+@@ -509,7 +531,7 @@ class DuplexSessionAttachmentRegistry:
+                 try:
+                     await send(dict(activation_payload_factory(rotated_token, attachment_generation)))
+                     for entry in replay_entries:
+-                        await send(dict(entry.payload))
++                        await send(entry.wire_payload())
+                 except (Exception, asyncio.CancelledError):
+                     # CancelledError derives from BaseException, so an
+                     # ``except Exception`` here would let a cancellation during
+diff --git a/vllm_omni/entrypoints/duplex/warmup.py b/vllm_omni/entrypoints/duplex/warmup.py
+index 0bf2d59..70baffa 100644
+--- a/vllm_omni/entrypoints/duplex/warmup.py
++++ b/vllm_omni/entrypoints/duplex/warmup.py
+@@ -20,6 +20,7 @@ import math
+ import struct
+ import time
+ import uuid
++from dataclasses import dataclass
+ from io import BytesIO
+ from typing import TYPE_CHECKING, TypedDict, cast
+ 
+@@ -28,6 +29,8 @@ import pybase64 as base64
+ from vllm.logger import init_logger
+ 
+ if TYPE_CHECKING:
++    from vllm_omni.engine.duplex.config import DuplexCapabilities
++    from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
+     from vllm_omni.entrypoints.duplex_omni import DuplexOmni
+ 
+ logger = init_logger(__name__)
+@@ -54,8 +57,25 @@ class _WarmupAudioAppendKwargs(TypedDict, total=False):
+     video_frames: list[str]
+ 
+ 
++@dataclass(frozen=True)
++class _ProcessWarmupProfile:
++    """Serializable startup facts, without loading a model plugin in the API process."""
++
++    engine: ProcessDuplexEngineClient
++
++    def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
++        return self.engine.duplex_capabilities
++
++    def silence_unit_payload(self) -> dict[str, object]:
++        return dict(self.engine.metadata.warmup_audio)
++
++
+ def lookup_duplex_plugin(engine_client: object) -> object | None:
++    from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
++
+     engine = getattr(engine_client, "engine", None)
++    if isinstance(engine, ProcessDuplexEngineClient):
++        return _ProcessWarmupProfile(engine)
+     plugin = getattr(engine, "plugin", None) if engine is not None else None
+     if plugin is None:
+         plugin = getattr(engine_client, "plugin", None)
+diff --git a/vllm_omni/entrypoints/duplex/websocket.py b/vllm_omni/entrypoints/duplex/websocket.py
+index 1224f7d..883232c 100644
+--- a/vllm_omni/entrypoints/duplex/websocket.py
++++ b/vllm_omni/entrypoints/duplex/websocket.py
+@@ -42,7 +42,12 @@ def attachment_callbacks(websocket: WebSocket) -> tuple[SendJson, CloseFn]:
+ 
+     async def attachment_send(payload: dict[str, object]) -> None:
+         try:
+-            await websocket.send_json(payload)
++            encoded_text = getattr(payload, "encoded_text", None)
++            if isinstance(encoded_text, str):
++                # Already encoded by the event journal with send_json's settings.
++                await websocket.send_text(encoded_text)
++            else:
++                await websocket.send_json(payload)
+         except RuntimeError as exc:
+             message = str(exc)
+             if "after sending 'websocket.close'" in message or "response already completed" in message:
+diff --git a/vllm_omni/entrypoints/duplex_omni.py b/vllm_omni/entrypoints/duplex_omni.py
+index 1e297aa..69e3ce5 100644
+--- a/vllm_omni/entrypoints/duplex_omni.py
++++ b/vllm_omni/entrypoints/duplex_omni.py
+@@ -26,13 +26,15 @@ Example::
+ from __future__ import annotations
+ 
+ import asyncio
+-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
++import weakref
++from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+ from contextlib import AbstractContextManager, suppress
+ from typing import Any
+ from uuid import uuid4
+ 
+ from vllm.logger import init_logger
+ 
++from vllm_omni.config.endpoint_policy import EndpointRestriction, OmniServingCapability
+ from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+ from vllm_omni.engine.duplex import commands as duplex_commands
+ from vllm_omni.engine.duplex.commands import DuplexCommand
+@@ -44,8 +46,10 @@ from vllm_omni.engine.duplex.messages import (
+     DuplexSessionError,
+     DuplexSessionEventMessage,
+ )
++from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
+ from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
+ from vllm_omni.entrypoints.async_omni import AsyncOmni
++from vllm_omni.outputs import OmniRequestOutput
+ 
+ logger = init_logger(__name__)
+ 
+@@ -55,6 +59,28 @@ _DEFAULT_CONTROL_TIMEOUT_S = 10.0
+ _DEFAULT_OPEN_TIMEOUT_S = 60.0
+ 
+ 
++class _ProcessWorkerRuntime:
++    """Entrypoint-owned factory adapter; no frontend object is sent over IPC."""
++
++    def __init__(self, model: str, options: dict[str, Any]) -> None:
++        from vllm.plugins import load_general_plugins
++
++        from vllm_omni.entrypoints.duplex.warmup import warmup_silence_unit
++
++        load_general_plugins()
++        self.runtime = DuplexOmni(model=model, **options)
++        self.model = self.runtime.model
++        self.engine = self.runtime.engine
++        assert isinstance(self.engine, DuplexOmniEngine)
++        self.process_warmup_audio = warmup_silence_unit(self.engine.plugin)
++
++    async def check_health(self) -> None:
++        await self.runtime.check_health()
++
++    def shutdown(self) -> None:
++        self.runtime.shutdown()
++
++
+ class DuplexSessionHandle:
+     """Client-side view of one engine-resident duplex session.
+ 
+@@ -311,19 +337,42 @@ class DuplexOmni(AsyncOmni):
+ 
+     Construct it like ``AsyncOmni``. The pipeline must declare
+     ``duplex_plugin`` and the deploy config ``session_mode: duplex``; the
+-    engine raises at startup otherwise. There is no ``generate()``: duplex
+-    serving is session-only.
++    engine raises at startup otherwise. ``duplex_engine_backend_as_process=True``
++    isolates the runtime from the frontend GIL and restricts this deployment
++    to sessions. The default ``False`` also permits model-supported chat.
+     """
+ 
+-    engine: DuplexOmniEngine
++    session_only: bool = False
++    final_output_task: asyncio.Task[None] | None
++    engine: DuplexOmniEngine | ProcessDuplexEngineClient  # type: ignore[assignment]
+ 
+     def _create_engine(self, **engine_kwargs: Any) -> DuplexOmniEngine:
+         from vllm_omni.entrypoints.duplex.audio_encoding import encode_audio
+ 
+         return DuplexOmniEngine(duplex_audio_encoder=encode_audio, **engine_kwargs)
+ 
+-    def __init__(self, model: str = "", *args: Any, **kwargs: Any) -> None:
+-        super().__init__(model, *args, **kwargs)
++    def __init__(
++        self,
++        model: str = "",
++        *args: Any,
++        duplex_engine_backend_as_process: bool = False,
++        **kwargs: Any,
++    ) -> None:
++        self.session_only = duplex_engine_backend_as_process
++        if self.session_only:
++            if args:
++                raise TypeError("The process duplex backend accepts keyword engine options only")
++            self.engine = ProcessDuplexEngineClient(model, kwargs, factory=_ProcessWorkerRuntime)
++            self.model = self.engine.metadata.model
++            self._initialize_output_state()
++            self._initialize_async_frontend()
++            self.endpoint_restrictions += tuple(
++                EndpointRestriction(capability, "The process duplex backend serves sessions only")
++                for capability in OmniServingCapability
++            )
++            self._weak_finalizer = weakref.finalize(self, self.engine.shutdown)
++        else:
++            super().__init__(model, *args, **kwargs)
+         self._handles: dict[str, DuplexSessionHandle] = {}
+         #: Rollbacks of resumes whose caller was cancelled mid-RPC (see ``resume_session``).
+         self._resume_compensations: set[asyncio.Task[None]] = set()
+@@ -331,6 +380,23 @@ class DuplexOmni(AsyncOmni):
+         #: whose answers keep timing out.
+         self._resume_replay_backoff_s: tuple[float, float] = (0.5, 5.0)
+ 
++    async def generate(self, *args: Any, **kwargs: Any) -> AsyncGenerator[OmniRequestOutput, None]:
++        if self.session_only:
++            raise NotImplementedError("The process duplex backend serves sessions only; use open_session()")
++        async for output in super().generate(*args, **kwargs):
++            yield output
++
++    async def aclose(self) -> None:
++        """Release sessions and flush the process shutdown before joining it."""
++        try:
++            await self.close_all_sessions()
++        finally:
++            try:
++                if isinstance(self.engine, ProcessDuplexEngineClient):
++                    await self.engine.aclose()
++            finally:
++                self.shutdown()
++
+     # ---- deployment facts ----
+ 
+     @property
+@@ -651,7 +717,14 @@ class DuplexOmni(AsyncOmni):
+         self._handles.clear()
+         for compensation in list(self._resume_compensations):
+             compensation.cancel()
+-        super().shutdown(timeout)
++        if isinstance(self.engine, ProcessDuplexEngineClient):
++            if self.final_output_task is not None:
++                self.final_output_task.cancel()
++                self.final_output_task = None
++            self.engine.shutdown(timeout)
++            self._weak_finalizer.detach()
++        else:
++            super().shutdown(timeout)
+ 
+ 
+ __all__ = ["DuplexOmni", "DuplexSessionHandle"]
+diff --git a/vllm_omni/entrypoints/omni_base.py b/vllm_omni/entrypoints/omni_base.py
+index e128b51..820f00c 100644
+--- a/vllm_omni/entrypoints/omni_base.py
++++ b/vllm_omni/entrypoints/omni_base.py
+@@ -197,7 +197,7 @@ class OmniBase(PDDisaggregationMixin):
+         if "log_requests" in kwargs:
+             raise TypeError("`log_requests` has been removed in Omni/AsyncOmni. Use `log_stats`.")
+         model = omni_snapshot_download(model)
+-        self.__dict__["_name"] = self.__class__.__name__
++        self._initialize_output_state()
+         self.model = model
+         self.log_stats = log_stats
+         self.collect_stage_metrics = collect_stage_metrics
+@@ -235,7 +235,6 @@ class OmniBase(PDDisaggregationMixin):
+         # (explicit ``False``) is not fallen-back-through by ``or``.
+         self.async_chunk = bool(getattr(self.engine, "async_chunk", False))
+ 
+-        self.request_states: dict[str, ClientRequestState] = {}
+         self.mod_metrics = OmniModalityMetrics(model_name=model, log_stats=log_stats)
+ 
+         self.default_sampling_params_list = self.engine.default_sampling_params_list
+@@ -257,6 +256,11 @@ class OmniBase(PDDisaggregationMixin):
+         # PD disaggregation state (detects if a prefill/decode stage pair is configured)
+         self._init_pd_state()
+ 
++    def _initialize_output_state(self) -> None:
++        """Bookkeeping shared by generation and session-only frontends."""
++        self.__dict__["_name"] = self.__class__.__name__
++        self.request_states: dict[str, ClientRequestState] = {}
++
+     def _create_engine(self, **engine_kwargs: Any) -> OmniEngineBase:
+         """Construct this entrypoint's engine (``AsyncOmniEngine`` for turn-based use)."""
+         raise NotImplementedError
+diff --git a/vllm_omni/entrypoints/openai/api_server.py b/vllm_omni/entrypoints/openai/api_server.py
+index 7076761..4b681fb 100644
+--- a/vllm_omni/entrypoints/openai/api_server.py
++++ b/vllm_omni/entrypoints/openai/api_server.py
+@@ -459,7 +459,7 @@ async def omni_run_server_worker(
+         is_pure_diffusion = vllm_config is None
+         if is_pure_diffusion:
+             logger.info(
+-                "Starting vLLM API server (pure diffusion mode) on %s",
++                "Starting vLLM API server without a frontend LLM configuration on %s",
+                 listen_address,
+             )
+             # The vLLM 0.27 launcher's shutdown path reads
+@@ -694,9 +694,14 @@ async def build_async_omni_from_stage_config(
+             kwargs.setdefault("log_stats", True)
+         if client_config is not None:
+             kwargs["client_config"] = client_config
++        backend_as_process = kwargs.pop("duplex_engine_backend_as_process", False)
+         if _should_serve_duplex(model, kwargs):
++            if backend_as_process:
++                kwargs["duplex_engine_backend_as_process"] = True
+             async_omni = DuplexOmni(model=model, **kwargs)
+         else:
++            if backend_as_process:
++                raise ValueError("--duplex-engine-backend-as-process requires a session_mode: duplex deployment")
+             async_omni = AsyncOmni(model=model, **kwargs)
+ 
+         # # Don't keep the dummy data in memory
+@@ -705,7 +710,10 @@ async def build_async_omni_from_stage_config(
+         yield async_omni
+     finally:
+         if async_omni:
+-            async_omni.shutdown()
++            if isinstance(async_omni, DuplexOmni) and backend_as_process:
++                await async_omni.aclose()
++            else:
++                async_omni.shutdown()
+ 
+ 
+ async def _init_duplex_app_state(
+@@ -719,11 +727,14 @@ async def _init_duplex_app_state(
+     """Minimal app state for a duplex server: only the surfaces a duplex session backs."""
+     state.vllm_config = vllm_config
+     state.diffusion_engine = None
+-    state.openai_serving_models = OpenAIServingModels(
+-        engine_client=engine_client,  # type: ignore[arg-type]
+-        base_model_paths=base_model_paths,
+-        lora_modules=None,
+-    )
++    if engine_client.session_only:
++        state.openai_serving_models = openai_models_serving.SessionServingModels(base_model_paths)
++    else:
++        state.openai_serving_models = OpenAIServingModels(
++            engine_client=engine_client,  # type: ignore[arg-type]
++            base_model_paths=base_model_paths,
++            lora_modules=None,
++        )
+     state.serving_tokenization = None
+     state.serving_tokens = None
+     # Replaced by the chat init below when the model serves chat.
+@@ -782,7 +793,7 @@ async def _init_duplex_chat(
+     answering badly. ``endpoint_restrictions`` remains the per-deployment
+     opt-out on top of this.
+     """
+-    if not engine_client.duplex_capabilities.supports_chat_completions:
++    if engine_client.session_only or not engine_client.duplex_capabilities.supports_chat_completions:
+         return None
+     supported_tasks: set[str] = {"generate"}
+     if hasattr(engine_client, "get_supported_tasks"):
+diff --git a/vllm_omni/entrypoints/openai/models/serving.py b/vllm_omni/entrypoints/openai/models/serving.py
+index 9917098..beda576 100644
+--- a/vllm_omni/entrypoints/openai/models/serving.py
++++ b/vllm_omni/entrypoints/openai/models/serving.py
+@@ -57,3 +57,21 @@ class _DiffusionServingModels:
+                 for base_model in self._base_model_paths
+             ]
+         )
++
++
++class SessionServingModels:
++    """Model listing for session-only serving, without LLM renderer setup."""
++
++    def __init__(self, base_model_paths: list[BaseModelPath]) -> None:
++        self.base_model_paths = base_model_paths
++
++    def is_base_model(self, model_name: str) -> bool:
++        return any(model.name == model_name for model in self.base_model_paths)
++
++    async def show_available_models(self) -> ModelList:
++        return ModelList(
++            data=[
++                ModelCard(id=model.name, root=model.model_path, permission=[ModelPermission()])
++                for model in self.base_model_paths
++            ]
++        )
+diff --git a/vllm_omni/model_executor/common/duplex/data_plane.py b/vllm_omni/model_executor/common/duplex/data_plane.py
+index 86cc286..4ecbcb0 100644
+--- a/vllm_omni/model_executor/common/duplex/data_plane.py
++++ b/vllm_omni/model_executor/common/duplex/data_plane.py
+@@ -1,13 +1,16 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+-"""Data plane for models whose final stage streams cumulative audio and text.
+-
+-The stage runner re-sends the whole waveform (and transcript) it has produced
+-so far for one request; the session needs only what is new. This data plane
+-keeps one cursor per request, slices the delta, encodes it for the wire and
+-reports it as one internal ``response.output_audio.delta``-shaped result.
+-Model-specific constants (stage role, runtime metadata, default rate) are
+-class attributes for a subclass to set.
++"""Data plane for models whose final stage streams audio and cumulative text.
++
++By default the stage runner re-sends the whole waveform (and transcript) it has
++produced so far for one request; the session needs only what is new. This data
++plane keeps one cursor per request, slices the delta, encodes it for the wire
++and reports it as one internal ``response.output_audio.delta``-shaped result.
++A subclass whose final stage runs with ``RequestOutputKind.DELTA`` sets
++``audio_output_is_delta``: each output then carries only the audio produced
++since the previous one, possibly as a list of chunks, which is joined and
++passed through unsliced. Model-specific constants (stage role, runtime
++metadata, default rate) are class attributes for a subclass to set.
+ """
+ 
+ from __future__ import annotations
+@@ -15,6 +18,9 @@ from __future__ import annotations
+ from collections.abc import Callable, Iterator
+ from dataclasses import dataclass
+ 
++import numpy as np
++import torch
++
+ from vllm_omni.engine.duplex.contracts import duplex_resource_request_belongs_to_session
+ from vllm_omni.engine.duplex.plugin import DuplexDataPlane, DuplexDataPlaneContext
+ from vllm_omni.model_executor.common.request_outputs import (
+@@ -47,6 +53,9 @@ class CumulativeAudioTextDataPlane(DuplexDataPlane):
+     runner_kv_backed: bool = True
+     owned_runtime: bool = False
+     default_sample_rate_hz: int = 24000
++    # True when the final stage runs with ``RequestOutputKind.DELTA``: each
++    # output then carries only its new samples, so they pass through unsliced.
++    audio_output_is_delta: bool = False
+ 
+     def __init__(self, encode_audio: EncodeAudio) -> None:
+         self._encode_audio = encode_audio
+@@ -99,10 +108,15 @@ class CumulativeAudioTextDataPlane(DuplexDataPlane):
+         state = self._requests.setdefault(request_id, _RequestCursor()) if request_id is not None else _RequestCursor()
+         multimodal = multimodal_output(output, completion)
+         audio = audio_value(multimodal)
+-        audio_delta = slice_audio_delta(audio, state.audio_samples)
+-        total_samples = audio_sample_count(audio)
+-        if total_samples is not None:
+-            state.audio_samples = total_samples
++        if self.audio_output_is_delta:
++            audio_delta = _join_audio_chunks(audio)
++            if not audio_sample_count(audio_delta):
++                audio_delta = None
++        else:
++            audio_delta = slice_audio_delta(audio, state.audio_samples)
++            total_samples = audio_sample_count(audio)
++            if total_samples is not None:
++                state.audio_samples = total_samples
+ 
+         text = text_value(multimodal, completion)
+         delta_text = text_delta(text, state.text)
+@@ -133,3 +147,18 @@ class CumulativeAudioTextDataPlane(DuplexDataPlane):
+ 
+ 
+ __all__ = ["CumulativeAudioTextDataPlane"]
++
++
++def _join_audio_chunks(audio: object | None) -> object | None:
++    """One flat waveform for DELTA audio that arrived as several chunks.
++
++    In DELTA mode the output processor skips consolidation, so audio from more
++    than one step can reach the data plane as a list of tensors or arrays.
++    """
++    if not isinstance(audio, (list, tuple)):
++        return audio
++    if not audio:
++        return None
++    if all(isinstance(chunk, torch.Tensor) for chunk in audio):
++        return torch.cat([chunk.reshape(-1) for chunk in audio])
++    return np.concatenate([np.asarray(chunk, dtype=np.float32).reshape(-1) for chunk in audio])
+diff --git a/vllm_omni/model_executor/models/personaplex/duplex/data_plane.py b/vllm_omni/model_executor/models/personaplex/duplex/data_plane.py
+index 9dba81f..e219ac1 100644
+--- a/vllm_omni/model_executor/models/personaplex/duplex/data_plane.py
++++ b/vllm_omni/model_executor/models/personaplex/duplex/data_plane.py
+@@ -1,6 +1,6 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+-"""PersonaPlex output projection: cumulative Code2Wav audio and inner-monologue text into deltas."""
++"""PersonaPlex output projection: per-step Code2Wav audio and inner-monologue text into deltas."""
+ 
+ from __future__ import annotations
+ 
+@@ -9,9 +9,11 @@ from vllm_omni.model_executor.models.personaplex.duplex.config import SAMPLE_RAT
+ 
+ 
+ class PersonaPlexDataPlaneSession(CumulativeAudioTextDataPlane):
+-    """Project cumulative staged PersonaPlex output into Realtime deltas (24 kHz by default)."""
++    """Project staged PersonaPlex output into Realtime deltas (24 kHz by default)."""
+ 
+     default_sample_rate_hz = SAMPLE_RATE
++    # The plugin runs Code2Wav with DELTA output (see configure_sampling_params).
++    audio_output_is_delta = True
+ 
+ 
+ __all__ = ["PersonaPlexDataPlaneSession"]
+diff --git a/vllm_omni/model_executor/models/personaplex/duplex/plugin.py b/vllm_omni/model_executor/models/personaplex/duplex/plugin.py
+index 1a9bdf4..8d31bf1 100644
+--- a/vllm_omni/model_executor/models/personaplex/duplex/plugin.py
++++ b/vllm_omni/model_executor/models/personaplex/duplex/plugin.py
+@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
+ from pathlib import PurePath
+ from typing import TYPE_CHECKING
+ 
+-from vllm.sampling_params import SamplingParams
++from vllm.sampling_params import RequestOutputKind, SamplingParams
+ 
+ from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
+ from vllm_omni.engine.duplex.contracts import (
+@@ -94,6 +94,9 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
+     #: One codec frame: the runner keeps a model turn clocked with these when the client pauses.
+     silence_continuation_samples = FRAME_SIZE
+     silence_continuation_sample_rate_hz = SAMPLE_RATE
++    # The Stage 0 worker reads the voice/persona from the runtime config and
++    # never the session config, so no append builds or ships one (#8405).
++    plans_from_session_config = False
+ 
+     def __init__(self, encode_audio: EncodeAudio) -> None:
+         super().__init__(encode_audio)
+@@ -115,6 +118,15 @@ class PersonaPlexDuplexPlugin(DuplexModelPlugin):
+         if not defaults:
+             return defaults
+         configured = list(defaults)
++        # The final (Code2Wav) request lives for the whole session. CUMULATIVE
++        # output makes the output processor re-concatenate every earlier
++        # waveform on each frame, so per-frame cost grows with session length.
++        # PersonaPlexDataPlaneSession.audio_output_is_delta relies on this.
++        final = configured[-1]
++        if len(configured) > 1 and isinstance(final, SamplingParams):
++            final = final.clone()
++            final.output_kind = RequestOutputKind.DELTA
++            configured[-1] = final
+         stage0 = defaults[0]
+         if isinstance(stage0, SamplingParams):
+             # Greedy, one temporal token per frame: the native stepper takes
+diff --git a/vllm_omni/protocol/duplex/__init__.py b/vllm_omni/protocol/duplex/__init__.py
+index d89a013..6a80936 100644
+--- a/vllm_omni/protocol/duplex/__init__.py
++++ b/vllm_omni/protocol/duplex/__init__.py
+@@ -56,8 +56,11 @@ from vllm_omni.protocol.duplex.errors import (
+     realtime_error_type,
+ )
+ from vllm_omni.protocol.realtime.audio import (
++    CONVERTIBLE_INPUT_FORMATS,
+     MAX_INPUT_SAMPLE_RATE_HZ,
+     MIN_INPUT_SAMPLE_RATE_HZ,
++    base64_decoded_size,
++    convert_input_audio_to_pcm_f32,
+     convert_input_audio_with_rate,
+     convert_output_audio,
+     decode_g711_alaw,
+@@ -111,6 +114,7 @@ from vllm_omni.protocol.realtime.session import (
+ )
+ 
+ __all__ = [
++    "CONVERTIBLE_INPUT_FORMATS",
+     "MAX_INPUT_SAMPLE_RATE_HZ",
+     "MIN_INPUT_SAMPLE_RATE_HZ",
+     "REALTIME_ERROR_TYPES_BY_CODE",
+@@ -123,6 +127,8 @@ __all__ = [
+     "RealtimeProtocolError",
+     "RealtimeSessionRejection",
+     "apply_realtime_session_defaults",
++    "base64_decoded_size",
++    "convert_input_audio_to_pcm_f32",
+     "convert_input_audio_with_rate",
+     "convert_output_audio",
+     "copy_realtime_input_hints",
+diff --git a/vllm_omni/protocol/realtime/audio.py b/vllm_omni/protocol/realtime/audio.py
+index 5f16382..4fb739b 100644
+--- a/vllm_omni/protocol/realtime/audio.py
++++ b/vllm_omni/protocol/realtime/audio.py
+@@ -149,6 +149,10 @@ def encode_float32_mono_wav_base64(
+         return base64.b64encode(buffer.getvalue()).decode("ascii")
+ 
+ 
++#: Input formats :func:`convert_input_audio_to_pcm_f32` decodes; anything else passes through unchanged.
++CONVERTIBLE_INPUT_FORMATS = frozenset({"pcm16", "pcm_s16le", "s16le", "g711_ulaw", "g711_alaw"})
++
++
+ def convert_input_audio_with_rate(
+     audio: object,
+     fmt: object,
+@@ -156,17 +160,39 @@ def convert_input_audio_with_rate(
+     sample_rate_hz: int | float | None = None,
+     target_sample_rate_hz: int = 16_000,
+ ) -> tuple[object, object, int | float | None]:
++    pcm, out_fmt, out_rate = convert_input_audio_to_pcm_f32(
++        audio, fmt, sample_rate_hz=sample_rate_hz, target_sample_rate_hz=target_sample_rate_hz
++    )
++    if pcm is None:
++        return audio, out_fmt, out_rate
++    return base64.b64encode(pcm).decode("ascii"), out_fmt, out_rate
++
++
++def convert_input_audio_to_pcm_f32(
++    audio: object,
++    fmt: object,
++    *,
++    sample_rate_hz: int | float | None = None,
++    target_sample_rate_hz: int = 16_000,
++) -> tuple[bytes | None, object, int | float | None]:
++    """:func:`convert_input_audio_with_rate` returning the converted PCM as raw bytes.
++
++    The bytes are little-endian float32 at ``target_sample_rate_hz``. None means
++    the audio is left as it came (a format this does not convert, or input it
++    cannot decode), with ``fmt`` and the rate as :func:`convert_input_audio_with_rate`
++    reports them. A caller that needs the samples skips a base64 round trip.
++    """
+     if not isinstance(audio, str) or not isinstance(fmt, str):
+-        return audio, fmt, sample_rate_hz
++        return None, fmt, sample_rate_hz
+     normalized = fmt.lower()
+-    if normalized not in {"pcm16", "pcm_s16le", "s16le", "g711_ulaw", "g711_alaw"}:
+-        return audio, fmt, sample_rate_hz
++    if normalized not in CONVERTIBLE_INPUT_FORMATS:
++        return None, fmt, sample_rate_hz
+     if isinstance(sample_rate_hz, int | float):
+         sample_rate_hz = validate_input_sample_rate_hz(sample_rate_hz)
+     try:
+         raw = base64.b64decode(audio.strip(), validate=False)
+     except (binascii.Error, ValueError):
+-        return audio, fmt, sample_rate_hz
++        return None, fmt, sample_rate_hz
+     if normalized == "g711_ulaw":
+         raw = decode_g711_ulaw(raw)
+         sample_rate_hz = sample_rate_hz if isinstance(sample_rate_hz, int | float) else 8_000
+@@ -174,7 +200,7 @@ def convert_input_audio_with_rate(
+         raw = decode_g711_alaw(raw)
+         sample_rate_hz = sample_rate_hz if isinstance(sample_rate_hz, int | float) else 8_000
+     elif len(raw) % 2:
+-        return audio, fmt, sample_rate_hz
++        return None, fmt, sample_rate_hz
+     if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) != target_sample_rate_hz:
+         raw = resample_pcm16_mono(
+             raw,
+@@ -183,8 +209,17 @@ def convert_input_audio_with_rate(
+         )
+         sample_rate_hz = target_sample_rate_hz
+     pcm = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+-    encoded = base64.b64encode(np.ascontiguousarray(pcm, dtype="<f4").tobytes()).decode("ascii")
+-    return encoded, "pcm_f32le", sample_rate_hz
++    return np.ascontiguousarray(pcm, dtype="<f4").tobytes(), "pcm_f32le", sample_rate_hz
++
++
++def base64_decoded_size(encoded: str) -> int | None:
++    """Byte length ``encoded`` decodes to, from its length and padding alone; None if not padded base64.
++
++    For audio this process encoded itself, where decoding only to measure it is waste.
++    """
++    if len(encoded) % 4:
++        return None
++    return len(encoded) // 4 * 3 - (2 if encoded.endswith("==") else 1 if encoded.endswith("=") else 0)
+ 
+ 
+ def convert_output_audio(
+diff --git a/vllm_omni/protocol/realtime/audio_input.py b/vllm_omni/protocol/realtime/audio_input.py
+index 0d89ae6..ff74e38 100644
+--- a/vllm_omni/protocol/realtime/audio_input.py
++++ b/vllm_omni/protocol/realtime/audio_input.py
+@@ -34,7 +34,7 @@ from typing import cast
+ 
+ import numpy as np
+ 
+-from vllm_omni.protocol.realtime.audio import convert_input_audio_with_rate
++from vllm_omni.protocol.realtime.audio import convert_input_audio_to_pcm_f32
+ from vllm_omni.protocol.realtime.errors import RealtimeProtocolError
+ from vllm_omni.protocol.realtime.formats import (
+     is_supported_realtime_input_format,
+@@ -235,29 +235,31 @@ def decode_audio_append(
+             event_id=event_id,
+         )
+     try:
+-        audio, fmt, sample_rate_hz = convert_input_audio_with_rate(
++        # Decoded once here: the speech check and the command both take these bytes.
++        audio_bytes, fmt, sample_rate_hz = convert_input_audio_to_pcm_f32(
+             audio,
+             fmt,
+             sample_rate_hz=sample_rate_hz if isinstance(sample_rate_hz, int | float) else None,
+         )
+     except ValueError as exc:
+         raise RealtimeProtocolError(str(exc), code="bad_event", event_id=event_id) from exc
++    if audio_bytes is None:  # not converted (already pcm_f32le, or undecodable): take the wire bytes as they are
++        try:
++            audio_bytes = base64.b64decode(cast("str", audio), validate=True)
++        except (binascii.Error, ValueError) as exc:
++            raise RealtimeProtocolError("input audio is not valid base64", code="bad_audio", event_id=event_id) from exc
+     hints: dict[str, object] = {}
+     if hints_source is not None:
+         copy_realtime_input_hints(hints_source, hints)
+     copy_realtime_input_hints(event, hints)
+     looks_like_speech = input_looks_like_speech(
+         {**(hints_source or {}), **event},
+-        audio=audio,
++        audio=audio_bytes,
+         fmt=fmt,
+         overlap_silence_rms=defaults.overlap_silence_rms,
+     )
+     duration_ms = hints.get("duration_ms", hints.get("audio_duration_ms"))
+     audio_end_ms = hints.get("audio_end_ms")
+-    try:
+-        audio_bytes = base64.b64decode(audio, validate=True) if isinstance(audio, str) and audio else b""
+-    except (binascii.Error, ValueError) as exc:
+-        raise RealtimeProtocolError("input audio is not valid base64", code="bad_audio", event_id=event_id) from exc
+     return RealtimeAudioAppend(
+         event_id=event_id,
+         audio=audio_bytes,

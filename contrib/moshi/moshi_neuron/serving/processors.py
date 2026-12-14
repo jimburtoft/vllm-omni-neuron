@@ -45,3 +45,37 @@ def moshi_async_chunk(transfer_manager, multimodal_output, request, is_finished:
     if os.environ.get("MOSHI_S0_DECODE", "0") == "1":
         return pcm_passthrough_async_chunk(transfer_manager, multimodal_output, request, is_finished)
     return _pp.talker2code2wav_async_chunk(transfer_manager, multimodal_output, request, is_finished)
+
+
+def moshi_async_chunk_batch(transfer_manager, multimodal_outputs, requests, is_finished):
+    """`per_step_batch` form (vllm-omni #8933 `save_async_batch`): one call per stage-0 step for all sessions, no
+    per-request Request snapshot. Reads only the step's multimodal outputs and the given finish flags (PCM
+    pass-through mode, MOSHI_S0_DECODE=1: stage 0 already decoded the frame)."""
+    out = []
+    for mo, req, fin in zip(multimodal_outputs, requests, is_finished):
+        finished = bool(fin and not getattr(req, "resumable", False))
+        pcm = txt = None
+        if isinstance(mo, dict):
+            c = mo.get("codes")
+            r = (c.get("ref") if isinstance(c, dict) else None) if c is not None else mo.get("codes.ref")
+            a = (c.get("audio") if isinstance(c, dict) else None) if c is not None else mo.get("codes.audio")
+            pcm = r if isinstance(r, torch.Tensor) else None
+            if isinstance(a, torch.Tensor) and a.numel():
+                txt = a.reshape(-1)[-1:].to(torch.long)
+        if pcm is None or pcm.numel() == 0:
+            if finished:
+                out.append(OmniPayloadStruct(codes=CodesStruct(ref=torch.empty(0), audio=torch.tensor([-1])),
+                                             meta=MetaStruct(finished=torch.tensor(True))))
+            else:
+                out.append(OmniPayloadStruct(meta=MetaStruct(finished=torch.tensor(False),
+                                                             is_segment_finished=torch.tensor(False))))
+            continue
+        out.append(OmniPayloadStruct(codes=CodesStruct(ref=pcm.reshape(-1).float(),
+                                                       audio=txt if txt is not None else torch.tensor([-1])),
+                                     meta=MetaStruct(finished=torch.tensor(finished))))
+    return out
+
+
+# opt in only in PCM pass-through mode (the batch form does not run the code-stage de-delay processor)
+if os.environ.get("MOSHI_S0_DECODE", "0") == "1" and os.environ.get("MOSHI_BATCH_SAVE", "0") == "1":
+    moshi_async_chunk_batch.per_step_batch = True  # type: ignore[attr-defined]

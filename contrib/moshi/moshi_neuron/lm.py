@@ -342,6 +342,12 @@ class MoshiLM(nn.Module):
             if self.dep_fused:
                 from .kernels.depformer_fused_nki import depformer_all
                 self._dep_all = wrap_nki(depformer_all)
+                # head / embedding layouts of the fused kernel, built here (not lazily inside the compiled frame: a
+                # `hasattr` there becomes a Dynamo guard that a warm start's first call fails, so the first saved
+                # precompile entry never matches and that graph is re-traced on every start -- Task 080)
+                self.register_buffer("dn_headT", self.dep_heads.detach().transpose(1, 2).contiguous(),
+                                     persistent=False)                                  # [Q, 1024, 2048] ([in, out])
+                self.register_buffer("dn_embc", self.dep_emb.detach().contiguous(), persistent=False)  # [Q-1, 2048, 1024]
         self.dep_in_fused = os.environ.get("MOSHI_DEP_IN_FUSED", "1") == "1"
 
     # ---------------------------------------------------------------- temporal transformer
@@ -638,9 +644,6 @@ class MoshiLM(nn.Module):
                 torch.zeros(B, Q, device=tout.device)                               # [B, Q] uniforms (greedy: unused)
             if NS > Q:
                 uu = torch.cat([uu, uu[:, :NS - Q]], 1)
-            if not hasattr(self, "dn_headT"):
-                self.dn_headT = self.dep_heads.transpose(1, 2).contiguous()         # [Q, 1024, 2048] ([in, out])
-                self.dn_embc = self.dep_emb.contiguous()                            # [Q-1, 2048, 1024]
             force = None
             if force_audio is not None and os.environ.get("MOSHI_DEP_FUSED_TF", "0") == "1":
                 # validation only (teacher forcing): feed the forced codes into the next steps, return debug logits

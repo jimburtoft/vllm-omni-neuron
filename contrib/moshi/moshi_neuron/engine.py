@@ -23,6 +23,18 @@ from .lm import LMGenHost, MoshiFrame, MoshiLM
 from .mimi import MimiStreaming
 
 
+def _infer_mode():
+    """torch.no_grad() with the precompile cache on (default), else torch.inference_mode(). Torch caching-precompile
+    serializes each tensor guard with the dispatch keys of the trace-time FakeTensor (with ADInplaceOrView), which
+    inference-mode tensors lack, so every saved entry fails its first check on a warm start (Task 080)."""
+    import os as _os
+    import torch as _t
+    # default: no_grad whenever the precompile cache is on (MOSHI_PRECOMPILE, default 1); MOSHI_NO_INFERENCE_MODE=0/1
+    # overrides
+    nim = _os.environ.get("MOSHI_NO_INFERENCE_MODE", _os.environ.get("MOSHI_PRECOMPILE", "1"))
+    return _t.no_grad() if nim == "1" else _t.inference_mode()
+
+
 def gumbel(gen, shape, device):
     u = torch.rand(*shape, generator=gen).clamp_(1e-10, 1.0 - 1e-7)
     return (-torch.log(-torch.log(u))).to(device)
@@ -127,7 +139,7 @@ class MoshiStage0:
         self._ze = z(B, self.cfg.dim, dtype=lm_dtype) if self.emb_inputs else None
         self.tok_path = tok_path
 
-    @torch.inference_mode()
+    @_infer_mode()
     def reset(self, rows, seed=None):
         rows = list(rows)
         m = torch.zeros(self.B, dtype=torch.bool)
@@ -164,7 +176,7 @@ class MoshiStage0:
         q[row] = dict(emb=emb, ring=ring, P=P, offset=offset, i=0)
         return P
 
-    @torch.inference_mode()
+    @_infer_mode()
     def prefill_batched(self, row: int, voice: str, persona: str):
         """MOSHI_PP_PREFILL=1: whole PersonaPlex prompt in ONE prefill-graph call for the row (MoshiPrefill, P_MAX =
         MOSHI_PP_PMAX frames), instead of one prompt frame per serving step. Leaves the row exactly as the stepped
@@ -222,7 +234,7 @@ class MoshiStage0:
         self.dec_fresh = self.__dict__.get("dec_fresh", torch.zeros(self.B, dtype=torch.bool))
         self.dec_fresh[row] = True
 
-    @torch.inference_mode()
+    @_infer_mode()
     def prefill_prompt(self, row: int, voice: str, persona: str):
         """PersonaPlex system prompt for one freshly reset row (voice-prompt embeddings + silence + text persona +
         silence, all streams forced, as NVIDIA personaplex LMGen.step_system_prompts). Runs the row alone through the
@@ -338,7 +350,7 @@ class MoshiStage0:
                 return b
         return self.B
 
-    @torch.inference_mode()
+    @_infer_mode()
     def step(self, pcm_in, active=None):
         """pcm_in [B,1920] fp32 host. -> (raw [B,9], out [B,9], ready [B], (t_enc, t_lm)). Rows >= the chosen bucket
         must be inactive; their outputs are zeros and their state is untouched."""
@@ -371,18 +383,27 @@ class MoshiStage0:
             return self._step_fused(pcm_in, active, Bb, mreset, reset, t0)
         if self.enc_shard and Bb >= self.tp:
             tp, r = self.tp, self.rank
-            sel = torch.arange(r, Bb, tp)
-            g = self._encgather.get(Bb)
+            # MOSHI_ENC_PAD_BUCKETS: run the encoder at the next listed row count (extra rows inactive; their state
+            # is untouched) -- some per-rank row counts sliced from a larger state fail to compile (NCC_IGCA030,
+            # e.g. 14 of 20 rows at B=80)
+            epads = self.__dict__.get("_enc_pads")
+            if epads is None:
+                epads = self._enc_pads = sorted(int(x) for x in os.environ.get("MOSHI_ENC_PAD_BUCKETS", "").split(",")
+                                                if x.strip() and int(x) <= self.B)
+            Be = next((p for p in epads if p >= Bb), Bb)
+            sel = torch.arange(r, Be, tp)
+            g = self._encgather.get(Be)
             if g is None:
-                g = self._encgather[Bb] = self._cf_enc(_EncGather(self.mimi.enc))
+                g = self._encgather[Be] = self._cf_enc(_EncGather(self.mimi.enc))
             dv = self.device
             cg = g(pcm_in[sel].to(dv).view(sel.numel(), 1, -1), mreset[sel].to(dv), enc_active[sel].to(dv))
             self._tick("enc_call")
-            cg = cg.cpu()                                               # [tp * Bb/tp, 8] rank-major
+            cg = cg.cpu()                                               # [tp * Be/tp, 8] rank-major
             nb = sel.numel()
-            codes = torch.zeros(Bb, cg.shape[1], dtype=cg.dtype)
+            codes = torch.zeros(Be, cg.shape[1], dtype=cg.dtype)
             for q in range(tp):
-                codes[torch.arange(q, Bb, tp)] = cg[q * nb:(q + 1) * nb]
+                codes[torch.arange(q, Be, tp)] = cg[q * nb:(q + 1) * nb]
+            codes = codes[:Bb]
             self._tick("enc_d2h")
         elif self.enc_shard:
             # tiny buckets (< tp rows): every rank encodes all of them through the same per-rank-state graph is not
@@ -480,7 +501,7 @@ class MoshiStage0:
             self._tick("decode+gather")
         return raw, out, ready, (t1 - t0, t2 - t1)
 
-    @torch.inference_mode()
+    @_infer_mode()
     def _step_fused(self, pcm_in, active, Bb, mreset, reset, t0):
         B, dev = self.B, self.device
         h = self.host
@@ -512,39 +533,23 @@ class MoshiStage0:
             self.t_dec = time.perf_counter() - t3
         return raw, out, ready, (0.0, t1 - t0)
 
-    @torch.inference_mode()
+    @_infer_mode()
     def finish_deferred_decode(self):
-        """MOSHI_DEFER_DEC: complete the decoder launched by the previous step -> [B, 1920] PCM on rank 0 (zeros
-        elsewhere), or None if nothing was pending."""
-        pend = self.__dict__.pop("_dec_pending", None)
-        if pend is None:
-            return None
-        h, nsel, Bb = pend
-        pcm = h.cpu() if h is not None else torch.zeros(nsel, FRAME)
-        tp, r = self.tp, self.rank
-        if tp > 1:
-            import torch.distributed as dist
-            if r == 0:
-                parts = [torch.empty_like(pcm) for _ in range(tp)]
-                dist.gather(pcm, parts, dst=0)
-                full = torch.zeros(self.B, FRAME)
-                for q in range(tp):
-                    rows = torch.arange(q, Bb, tp) if self.interleave else torch.arange(q * self.Bl, (q + 1) * self.Bl)
-                    full[rows] = parts[q]
-                return full
-            dist.gather(pcm, None, dst=0)
-            return torch.zeros(self.B, FRAME)
-        if Bb < self.B:
-            full = torch.zeros(self.B, FRAME)
-            full[:pcm.shape[0]] = pcm
-            return full
-        return pcm
+        return _finish_deferred_decode_impl(self)
 
     def _decode_rows(self, out, ready, Bb=None):
         """Mimi-decode this rank's rows of the de-delayed frame; gather [B,1920] PCM to rank 0 (gloo).
         Rows are interleaved across ranks (rank r: rows r, r+tp, ...) so every rank has Bb/tp rows in any bucket."""
         Bb = Bb or self.B
         tp, r = self.tp, self.rank
+        # MOSHI_DEC_PAD_BUCKETS="24,32,40,48,64": decode the smallest listed row count >= Bb (rows past Bb are
+        # inactive: state untouched). Some decoder shapes fail to compile (Mimi decoder at 14 rows per rank =
+        # bucket 56 at TP4: NCC_IGCA030 SBUF allocation), so skip them for the decoder only.
+        pads = self.__dict__.get("_dec_pads")
+        if pads is None:
+            pads = self._dec_pads = sorted(int(x) for x in os.environ.get("MOSHI_DEC_PAD_BUCKETS", "").split(",")
+                                           if x.strip() and int(x) <= self.B)
+        Bb = next((p for p in pads if p >= Bb), Bb)
         dreset = ready & (self.host.offsets == self.host.max_delay + 1)
         df = self.__dict__.get("dec_fresh")
         if df is not None:
@@ -616,6 +621,34 @@ class MoshiStage0:
         return pcm
 
 
+def _finish_deferred_decode_impl(self):
+    """MOSHI_DEFER_DEC: complete the decoder launched by the previous step -> [B, 1920] PCM on rank 0 (zeros elsewhere),
+    or None if nothing was pending."""
+    pend = self.__dict__.pop("_dec_pending", None)
+    if pend is None:
+        return None
+    h, nsel, Bb = pend
+    pcm = h.cpu() if h is not None else torch.zeros(nsel, FRAME)
+    tp, r = self.tp, self.rank
+    if tp > 1:
+        import torch.distributed as dist
+        if r == 0:
+            parts = [torch.empty_like(pcm) for _ in range(tp)]
+            dist.gather(pcm, parts, dst=0)
+            full = torch.zeros(self.B, FRAME)
+            for q in range(tp):
+                rows = torch.arange(q, Bb, tp) if self.interleave else torch.arange(q * self.Bl, (q + 1) * self.Bl)
+                full[rows] = parts[q]
+            return full
+        dist.gather(pcm, None, dst=0)
+        return torch.zeros(self.B, FRAME)
+    if Bb < self.B:
+        full = torch.zeros(self.B, FRAME)
+        full[:pcm.shape[0]] = pcm
+        return full
+    return pcm
+
+
 class _EncGather(torch.nn.Module):
     """Mimi encoder for this rank's rows + in-graph all-gather of the codes across TP ranks."""
 
@@ -652,7 +685,7 @@ class MoshiDecoderRows:
         self.B, self.device = B, device
         self.mimi = MimiStreaming(mimi_path, B, device, dtype=dtype, compile_fn=compile_fn, encoder=False)
 
-    @torch.inference_mode()
+    @_infer_mode()
     def decode(self, codes, active, reset):
         return self.mimi.decode(codes.clamp(min=0), reset=reset, active=active).cpu()
 
@@ -670,7 +703,7 @@ class MoshiEngine:
     def reset(self, rows, seed=None):
         self.s0.reset(rows, seed)
 
-    @torch.inference_mode()
+    @_infer_mode()
     def step(self, pcm_in, active=None):
         """-> (pcm_out [B,1920], text [B], ready [B], (t_enc, t_lm, t_dec))."""
         B = self.B

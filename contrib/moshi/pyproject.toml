@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "moshi-neuron"
+version = "0.1.0"
+description = "Moshi / PersonaPlex full-duplex speech on AWS Trainium via vLLM-Omni Neuron"
+requires-python = ">=3.10"
+
+[tool.setuptools]
+packages = ["moshi_neuron", "moshi_neuron.serving", "moshi_neuron.kernels"]
+
+
+# Loaded by vLLM's general-plugin loader in every process (including the spawned duplex-engine child), so the
+# moshi_neuron pipeline and the host-side patches register before the deploy config is read.
+[project.entry-points."vllm_omni.general_plugins"]
+moshi_neuron = "moshi_neuron.plugin:register"
+
+[project.entry-points."vllm.general_plugins"]
+moshi_neuron = "moshi_neuron.plugin:register"

@@ -1,0 +1,1 @@
+import os; os.environ.get("MOSHI_OMNI032")=="1" and __import__("vllm.plugins",fromlist=["x"]).load_general_plugins()

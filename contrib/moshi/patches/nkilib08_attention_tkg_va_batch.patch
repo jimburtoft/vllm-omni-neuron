@@ -1,0 +1,48 @@
+--- a/nkilib/core/attention/attention_tkg.py	2026-10-31 20:35:19.000000000 +0000
++++ b/nkilib/core/attention/attention_tkg.py	2026-11-30 10:30:37.046415703 +0000
+@@ -18,6 +18,7 @@
+ """
+ 
+ import math
++import os as _os_va
+ from dataclasses import dataclass
+ from typing import Any, Optional, Tuple
+ 
+@@ -4894,7 +4895,36 @@
+ 
+         # Load V_active to the last portion if needed (only on last FA tile).
+         # Skipped when appending: the active V goes into v_active_sb below, not over a prior slot.
+-        if atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
++        # NKILIB_VA_BATCH=1: with V-load batch-batching and s_active == 1 (one active slot per batch, inside the last
++        # block of the last fold), write the active V of the whole batch group with ONE strided DMA when the group's
++        # prior load is issued, instead of one 1-position DMA per batch (400 tiny Sync DMAs per layer at 100 rows/core).
++        va_batched = (
++            _os_va.environ.get("NKILIB_VA_BATCH", "0") == "1"
++            and atp.is_block_kv
++            and v_dma_batch_n_batches > 1
++            and cfg.s_active == 1
++            and atp.block_len > 1
++        )
++        if va_batched and atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
++            if b_in_group == 0:
++                _nfold_t = div_ceil(fa_tile_offset + fa_tile_s_prior, atp.block_len * TC.p_max) - fa_tile_offset // (
++                    atp.block_len * TC.p_max)
++                _slot = (_nfold_t - 1) * atp.block_len + atp.block_len - 1      # n_sprior index of the active slot
++                _g0 = btc.global_batch_offset + i_b
++                _dst = (
++                    (v_sb_shared)
++                    .slice(0, start=TC.p_max - 1, end=TC.p_max)
++                    .reshape_dim(1, [v_dma_batch_n_batches, fa_tile_n_sprior, cfg.d_head])
++                    .slice(2, start=_slot, end=_slot + 1)
++                )
++                _src = (
++                    (bufs.v_active_reshaped)
++                    .slice(0, start=_g0, end=_g0 + v_dma_batch_n_batches)
++                    .reshape_dim(1, [1, cfg.d_head])
++                    .expand_dim(0)
++                )
++                nisa.dma_copy(dst=_dst, src=_src, name=f"v_active_batched_b{i_b}_bt{btc.batch_tile_idx}")
++        elif atp.sprior_prg_id == atp.sprior_n_prgs - 1 and is_last_fa_tile and not atp.append_active_kv:
+             if atp.is_block_kv:
+                 num_blks_covering_s_active = div_ceil(cfg.s_active, atp.block_len)
+                 extra_covered = num_blks_covering_s_active * atp.block_len - cfg.s_active

@@ -17,7 +17,10 @@ from __future__ import annotations
 
 import os
 import pickle
+import logging
 import time
+
+logger = logging.getLogger("moshi.phases")
 
 
 def install():
@@ -53,6 +56,27 @@ def install():
             cur["n"] = len(getattr(r, "num_scheduled_tokens", {}) or {})
             if os.environ.get("MOSHI_PHASES_PKL") == "1":
                 cur["pk"] = len(pickle.dumps(r, protocol=pickle.HIGHEST_PROTOCOL))
+                st["pkn"] = st.get("pkn", 0) + 1
+                if st["pkn"] % 300 == 0:
+                    sz = {}
+                    for nm in ("scheduled_new_reqs", "scheduled_cached_reqs", "num_scheduled_tokens", "finished_req_ids",
+                               "pending_input_registrations", "kv_connector_metadata"):
+                        try:
+                            sz[nm] = len(pickle.dumps(getattr(r, nm, None), protocol=pickle.HIGHEST_PROTOCOL))
+                        except Exception:  # noqa: BLE001
+                            sz[nm] = -1
+                    nrs = getattr(r, "scheduled_new_reqs", None) or []
+                    per = {}
+                    if nrs:
+                        for f in ("prompt_token_ids", "block_ids", "sampling_params", "additional_information",
+                                  "model_intermediate_buffer", "mm_features", "prefill_token_ids"):
+                            try:
+                                per[f] = len(pickle.dumps(getattr(nrs[0], f, None), protocol=pickle.HIGHEST_PROTOCOL))
+                            except Exception:  # noqa: BLE001
+                                per[f] = -1
+                        per["len(prompt)"] = len(getattr(nrs[0], "prompt_token_ids", None) or [])
+                    import sys as _s
+                    _s.stderr.write(f"[MoshiPKL] step {st['pkn']} total {cur['pk']} B fields {sz} new_req[0] {per}\n")
             return r
 
         def e_(*a, **k):
@@ -70,11 +94,19 @@ def install():
             t = time.perf_counter(); r = o_u(*a, **k); cur["update"] += time.perf_counter() - t
             return r
 
+        had = {(o, nm): nm in o.__dict__ for o, nm in ((sched, "schedule"), (ex, "execute_model"),
+                                                      (sched, "update_from_output"))}
         sched.schedule, ex.execute_model, sched.update_from_output = s_, e_, u_
         try:
             return orig_step(self)
         finally:
-            sched.schedule, ex.execute_model, sched.update_from_output = o_s, o_e, o_u
+            # restore: drop our instance overrides (assigning the bound originals back would shadow any later
+            # class-level patch, e.g. MOSHI_COMPACT_SO, for good)
+            for (o, nm), was in had.items():
+                if was:
+                    setattr(o, nm, {"schedule": o_s, "execute_model": o_e, "update_from_output": o_u}[nm])
+                else:
+                    o.__dict__.pop(nm, None)
             cur["t1"] = time.perf_counter()
 
     EC.step = step
@@ -402,6 +434,80 @@ def install_snapshot_fix():
     return True
 
 
+def install_cumulative_tokens_fix():
+    """MOSHI_CUM_TOK_FIX=1 (duplex orchestrator process): OmniRequestState._new_completion_output attaches
+    `cumulative_token_ids = list(detokenizer.output_token_ids)` to every output -- a copy of the session's whole token
+    list (one token per 80 ms frame) per frame per session, O(session age) (12.5 us per call at 7500 tokens). Its
+    readers are inter-stage processors, the output-non-empty check and token-count metrics; a single-stage Moshi
+    session uses none of them per frame. Attach a lazy read-only view instead: a Sequence over the live token list
+    with len() / iteration / indexing / list(), so every reader still sees the cumulative ids without the copy."""
+    from vllm_omni.outputs import output_processor as op
+    S = op.OmniRequestState
+    if getattr(S, "_moshi_ctf", False):
+        return False
+    S._moshi_ctf = True
+    orig = S._new_completion_output
+    from collections.abc import Sequence
+
+    class _TokView(Sequence):
+        __slots__ = ("_src", "_n")
+
+        def __init__(self, src):
+            self._src, self._n = src, len(src)        # frozen length: later appends are not visible
+
+        def __len__(self):
+            return self._n
+
+        def __getitem__(self, i):
+            if isinstance(i, slice):
+                return list(self._src[:self._n])[i]
+            if i < 0:
+                i += self._n
+            if not 0 <= i < self._n:
+                raise IndexError(i)
+            return self._src[i]
+
+        def __iter__(self):
+            src = self._src
+            for i in range(self._n):
+                yield src[i]
+
+        def __eq__(self, other):
+            return list(self) == list(other)
+
+        def __repr__(self):
+            return f"_TokView(n={self._n})"
+
+    class _Detok:
+        """stand-in seen by orig(): output_token_ids is an empty tuple, every other attribute forwards."""
+        __slots__ = ("_d",)
+
+        def __init__(self, d):
+            object.__setattr__(self, "_d", d)
+
+        def __getattr__(self, name):
+            if name == "output_token_ids":
+                return ()
+            return getattr(object.__getattribute__(self, "_d"), name)
+
+    def _new_completion_output(self, token_ids, finish_reason, stop_reason, *a, **k):
+        detok = self.detokenizer
+        if detok is None or os.environ.get("MOSHI_CUM_TOK_FIX", "1") != "1":
+            return orig(self, token_ids, finish_reason, stop_reason, *a, **k)
+        ids = detok.output_token_ids
+        self.detokenizer = _Detok(detok)          # per-request attribute, same event-loop thread: no race
+        try:
+            out = orig(self, token_ids, finish_reason, stop_reason, *a, **k)
+        finally:
+            self.detokenizer = detok
+        if hasattr(out, "cumulative_token_ids"):
+            out.cumulative_token_ids = _TokView(ids)
+        return out
+
+    S._new_completion_output = _new_completion_output
+    return True
+
+
 def install_stage_events_cap():
     """MOSHI_STAGE_EVENTS_CAP=N (API-server process): vllm-omni's OrchestratorAggregator appends one
     StageRequestStats (+ StageStats) per 80 ms frame to stage_events[request_id] for the whole duplex session and
@@ -580,32 +686,47 @@ def install_output_queue_probe():
     return True
 
 
-def install_b64_cache():
-    """MOSHI_B64_CACHE=1 (API-server process), in the spirit of vllm-omni #9705 root cause 2: one 80 ms input frame's
-    base64 audio is decoded 4-5 times on the 0.29 append path (speech-heuristic RMS, payload size accounting, PCM
-    append buffer, append-plan validation, request build). Memoize base64.b64decode for the 256 most recent large strings (exact-string key), returning the same
-    bytes object. Results identical."""
-    import base64 as b64
-    if getattr(b64, "_moshi_cache", False):
+def install_worker_loop_timer():
+    """MOSHI_WLOOP=1 (TP workers): split the worker's time per RPC into dequeue wait / dequeue+unpickle / execute /
+    handle_output (pickle + enqueue of the response); rank 0 logs a 200-RPC average."""
+    import vllm.v1.executor.multiproc_executor as mpe
+    WP = mpe.WorkerProc
+    if getattr(WP, "_moshi_wl", False):
         return False
-    orig = b64.b64decode
-    cache = {}
-    order = []
+    WP._moshi_wl = True
+    from vllm.distributed.device_communicators import shm_broadcast as sb
+    MQ = sb.MessageQueue
+    st = dict(n=0, acq=0.0, deq=0.0, exe=0.0, out=0.0, t_last=None)
+    o_acq = MQ.acquire_read
+    o_deq = MQ.dequeue
 
-    def b64decode(s, altchars=None, validate=False):
-        if isinstance(s, str) and altchars is None and len(s) >= 1024:
-            key = (s, bool(validate))                # exact string + validate flag (same result and errors as stock)
-            hit = cache.get(key)
-            if hit is not None:
-                return hit
-            out = orig(s, validate=validate)
-            cache[key] = out
-            order.append(key)
-            if len(order) > 256:
-                cache.pop(order.pop(0), None)
-            return out
-        return orig(s, altchars=altchars, validate=validate)
+    def dequeue(self, *a, **k):
+        t0 = time.perf_counter()
+        r = o_deq(self, *a, **k)
+        st["deq"] += time.perf_counter() - t0
+        return r
+    MQ.dequeue = dequeue
+    o_exec = WP._execute_worker_rpc
+    o_ho = WP.handle_output
 
-    b64.b64decode = b64decode
-    b64._moshi_cache = True
+    def handle_output(self, output):
+        t0 = time.perf_counter()
+        r = o_ho(self, output)
+        st["out"] += time.perf_counter() - t0
+        return r
+    WP.handle_output = handle_output
+
+    def _execute_worker_rpc(self, rpc):
+        t0 = time.perf_counter()
+        out0 = st["out"]
+        o_exec(self, rpc)
+        st["exe"] += time.perf_counter() - t0 - (st["out"] - out0)
+        if rpc and rpc[0] == "execute_model":
+            st["n"] += 1
+            if st["n"] % 200 == 0 and getattr(self, "rank", 1) == 0:
+                n = 200
+                logger.warning("[MoshiWL/200] dequeue(wait+unpickle) %.2f ms, execute %.2f ms, handle_output %.2f ms",
+                               st["deq"] / n * 1e3, st["exe"] / n * 1e3, st["out"] / n * 1e3)
+                st.update(deq=0.0, exe=0.0, out=0.0)
+    WP._execute_worker_rpc = _execute_worker_rpc
     return True
