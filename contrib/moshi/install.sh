@@ -3,6 +3,7 @@
 # Run once per instance (idempotent). Must be run from the repo's contrib/moshi directory.
 set -eu
 V=${VENV:-/opt/aws_neuronx_venv_pytorch_inference_vllm_omni_0_32_0_0_3_0}
+[ -x "$V/bin/python" ] || V=$(python3 -c "import sys; print(sys.prefix)")
 SP=$("$V/bin/python" -c "import site; print(site.getsitepackages()[0])")
 SUDO=""; [ -w "$SP" ] || SUDO="sudo"
 echo "   (site-packages $SP, sudo=${SUDO:-none})"

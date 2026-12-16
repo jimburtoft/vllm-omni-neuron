@@ -336,12 +336,29 @@ class MoshiLM(nn.Module):
             # MOSHI_DEP_NKI_SPLIT=1: the two LNC2 cores split every depformer projection's columns (half the weights
             # each) instead of both running the full step.
             self._dep_split = 1 if (os.environ.get("MOSHI_DEP_NKI_SPLIT", "0") == "1" and self._dep_grid == 2) else 0
+            # MOSHI_DEP_SPLIT=1 (LNC=2 only): the per-step depformer kernel split across the two physical cores of the
+            # logical core by heads / residual columns / FFN columns (each core half the weights; bit-identical to
+            # depformer_step). Per-step path only (MOSHI_DEP_FUSED=0).
+            self._dep_rs = os.environ.get("MOSHI_DEP_SPLIT", "0") == "1" and self._dep_grid == 2
+            if self._dep_rs:
+                from .kernels.depformer_nki_lnc2 import depformer_step_rs
+                self._dep_k = wrap_nki(depformer_step_rs)
+                import sys
+                sys.stderr.write(f"[MoshiLM] depformer kernel: depformer_step_rs (LNC=2 split), pid {os.getpid()}\n")
             # MOSHI_DEP_FUSED=1: all depformer steps + head + top-k sampling + code embedding in ONE NKI launch
             # (kernels/depformer_fused_nki.py). Needs the multinomial sampler (one uniform per row and step).
             self.dep_fused = os.environ.get("MOSHI_DEP_FUSED", "0") == "1"
             if self.dep_fused:
                 from .kernels.depformer_fused_nki import depformer_all
                 self._dep_all = wrap_nki(depformer_all)
+                # MOSHI_DEP_FUSED_SPLIT=1 (LNC=2 only): the fused kernel with each step's 6 layers split across the two
+                # physical cores (heads / residual / FFN columns, kernels/depformer_fused_lnc2.py); same codes
+                self._dep_all_split = None
+                if os.environ.get("MOSHI_DEP_FUSED_SPLIT", "0") == "1" and self._dep_grid == 2:
+                    from .kernels.depformer_fused_lnc2 import depformer_all_split
+                    self._dep_all_split = wrap_nki(depformer_all_split)
+                    import sys
+                    sys.stderr.write(f"[MoshiLM] depformer kernel: depformer_all_split (LNC=2 split), pid {os.getpid()}\n")
                 # head / embedding layouts of the fused kernel, built here (not lazily inside the compiled frame: a
                 # `hasattr` there becomes a Dynamo guard that a warm start's first call fails, so the first saved
                 # precompile entry never matches and that graph is re-traced on every start -- Task 080)
@@ -648,11 +665,17 @@ class MoshiLM(nn.Module):
             if force_audio is not None and os.environ.get("MOSHI_DEP_FUSED_TF", "0") == "1":
                 # validation only (teacher forcing): feed the forced codes into the next steps, return debug logits
                 force = force_audio.to(torch.int32).contiguous()
-            res = self._dep_all[self._dep_grid](
-                din.transpose(0, 1).contiguous(), prev.to(self.dtype).contiguous(), uu[:, :NS].contiguous(),
-                self.dn_wqkv, self.dn_wo, self.dn_wg, self.dn_wu, self.dn_wd, self.dn_n1, self.dn_n2,
-                self.dn_headT, self.dn_embc, NS, Q, float(max(temp, 0.0)), int(tk), cfg.eps, 3,
-                1 if force is not None else 0, force)
+            if self._dep_all_split is not None and force is None:
+                res = self._dep_all_split[2](
+                    din.transpose(0, 1).contiguous(), prev.to(self.dtype).contiguous(), uu[:, :NS].contiguous(),
+                    self.dn_wqkv, self.dn_wo, self.dn_wg, self.dn_wu, self.dn_wd, self.dn_n1, self.dn_n2,
+                    self.dn_headT, self.dn_embc, NS, Q, float(max(temp, 0.0)), int(tk), cfg.eps, 1)
+            else:
+                res = self._dep_all[self._dep_grid](
+                    din.transpose(0, 1).contiguous(), prev.to(self.dtype).contiguous(), uu[:, :NS].contiguous(),
+                    self.dn_wqkv, self.dn_wo, self.dn_wg, self.dn_wu, self.dn_wd, self.dn_n1, self.dn_n2,
+                    self.dn_headT, self.dn_embc, NS, Q, float(max(temp, 0.0)), int(tk), cfg.eps, 3,
+                    1 if force is not None else 0, force)
             if force is not None:
                 codes, lgo = res
                 return codes.long()[:, :Q], lgo.transpose(0, 1)[:, :Q].float()
@@ -686,8 +709,12 @@ class MoshiLM(nn.Module):
                     kc_s, vc_s = torch.stack(ks_, 2), torch.stack(vs_, 2)
             else:
                 kc_s, vc_s = kc, vc
-            y, kn, vn = k(x, kc_s, vc_s, self.dn_wqkv[s], self.dn_wo[s], self.dn_wg[s], self.dn_wu[s], self.dn_wd[s],
-                          self.dn_n1, self.dn_n2, s_, cfg.eps, 7 if _FASTPV else 4, self._dep_split)
+            if self._dep_rs:
+                y, kn, vn = k(x, kc_s, vc_s, self.dn_wqkv[s], self.dn_wo[s], self.dn_wg[s], self.dn_wu[s],
+                              self.dn_wd[s], self.dn_n1, self.dn_n2, s_, cfg.eps, 3)
+            else:
+                y, kn, vn = k(x, kc_s, vc_s, self.dn_wqkv[s], self.dn_wo[s], self.dn_wg[s], self.dn_wu[s],
+                              self.dn_wd[s], self.dn_n1, self.dn_n2, s_, cfg.eps, 7 if _FASTPV else 4, self._dep_split)
             if s_ + 1 < NS:
                 if kv_stack:
                     ks_.append(kn); vs_.append(vn)
