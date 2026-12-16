@@ -16,6 +16,10 @@ export MOSHI_B=$B MOSHI_TP0=4 MOSHI_DEV0=0,1,2,3 MOSHI_DEV1=0 MOSHI_CONTEXT=1500
 # KV=fp8 (default, record config) or KV=bf16 (BF16 KV cache: fewer sessions, slightly better accuracy)
 if [ "${KV:-fp8}" = bf16 ]; then KVF="MOSHI_FP8_KV=0 MOSHI_FP8_PACKED=0"; else KVF="MOSHI_FP8_KV=1 MOSHI_FP8_PACKED=1"; fi
 export $KVF MOSHI_KV_BLOCK=12 MOSHI_DEP_NKI_MINB=1 MOSHI_DEP_FUSED=1 MOSHI_ENC_SHARD=1
+# the fused depformer split across the two physical cores of each LNC2 logical core (kernels/depformer_fused_lnc2.py):
+# ~1 ms off the device LM step, which lifts the real-time session ceiling by a bucket. Bitwise-equal output. Set
+# MOSHI_DEP_FUSED_SPLIT=0 to fall back to the unsplit fused kernel.
+export MOSHI_DEP_FUSED_SPLIT=${MOSHI_DEP_FUSED_SPLIT:-1}
 export MOSHI_DEP_STEPS=16 MOSHI_DEP_RUN=8 MOSHI_DEP_SHARD=1 MOSHI_MLP_XW=1 MOSHI_NC_COUNT=4
 export MOSHI_EMB_INPUTS=1 MOSHI_PP_PREFILL=1 MOSHI_S0_DECODE=1 MOSHI_SINGLE_STAGE=1
 export MOSHI_DEFER_DEC=${MOSHI_DEFER_DEC:-1} MOSHI_DEC_PAD_BUCKETS=$BK
