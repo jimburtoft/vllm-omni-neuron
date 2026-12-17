@@ -20,18 +20,23 @@ in the PersonaPlex reference; voice + persona prompt per session):
 
 | Concurrent sessions | Every frame on time | Per-frame response latency, p50 / p99 |
 |---|---|---|
-| 80 | yes | ~210 / ~300 ms |
-| **84** | **yes** | **~165 / ~550 ms** *(+80 ms audio latency, see below)* |
-| 88 | no (falls behind) | — |
+| **72** | **yes** | **~150 / ~250 ms** *(+80 ms audio latency, see below)* |
+| 80 | no (falls behind) | — |
 
-**~84 real-time sessions per device** is the reproducible ceiling on the public SDK 2.34 DLAMI with the default
-configuration (`scripts/serve_public.sh`, with the fused + LNC2-split depth transformer, `MOSHI_DEP_FUSED_SPLIT=1`). The
-real-time ceiling is set by the per-frame host cycle, not the device (steady LM step ~53 ms), so it varies a few
-sessions between instances; measure on your own instance and set the admission limit with `MOSHI_MAX_SESSIONS`.
+**~72 real-time sessions per device** is the reproducible ceiling on the public SDK 2.34 DLAMI with the default
+configuration (`scripts/serve_public.sh`: the fused + LNC2-split depth transformer, `MOSHI_DEP_FUSED_SPLIT=1`, and
+per-physical-core TP-worker pinning, `MOSHI_PIN_PERCORE=1`). Some instances reach 80-84 depending on host-CPU state;
+the ceiling is set by the per-frame host cycle, not the device (steady LM step ~53 ms). Measure on your own instance
+and set the admission limit with `MOSHI_MAX_SESSIONS`.
+
+> **TP-worker pinning is required for real time (default on).** On trn2.3xlarge (6 physical cores / 12 vCPUs) the 4 TP
+> workers must each get their own physical core; sharing one set makes them contend and the per-frame host cycle stalls
+> (measured: p50 ~150 ms pinned vs >1 s shared at the same session count, and the shared path needs a warm-up run).
+> `MOSHI_PIN_PERCORE=1` assigns worker k to core {2,3,4,5}+SMT sibling. Set `MOSHI_PIN_PERCORE=0` for the old shared set.
 
 > **Depth-transformer core split (default on).** `MOSHI_DEP_FUSED_SPLIT=1` splits the fused depth transformer across the
-> two physical NeuronCores of each LNC=2 logical core: ~1 ms off the device LM step (54 -> 53 ms), lifting the ceiling by
-> roughly one bucket. Output is bitwise-identical to the unsplit kernel. Set `MOSHI_DEP_FUSED_SPLIT=0` to disable.
+> two physical NeuronCores of each LNC=2 logical core: ~1 ms off the device LM step (54 -> 53 ms). Output is
+> bitwise-identical to the unsplit kernel. Set `MOSHI_DEP_FUSED_SPLIT=0` to disable.
 
 > **Trn3.** The same code runs unchanged on one Trainium3 device (TP4, LNC=2). The LM step is ~1.5x faster than trn2
 > (bucket 96: ~35 vs ~54 ms, the step is HBM-bandwidth bound); the host cycle limits throughput to ~112 real-time
@@ -97,7 +102,7 @@ bash scripts/serve_public.sh moshi          # starts the server (record config, 
 Then drive it with the bundled load client, or your own OpenAI-Realtime WebSocket client:
 
 ```bash
-bash scripts/serve_public.sh moshi 84        # same, plus 84 concurrent 4-min sessions from the bundled client
+bash scripts/serve_public.sh moshi 72        # same, plus 72 concurrent 4-min sessions from the bundled client
 python scripts/rel_analyze.py ~/runs/moshi   # per-window delivery / latency summary
 ```
 
@@ -121,8 +126,9 @@ Library over a block-paged ring KV cache; everything else is PyTorch compiled by
 |---|---|---|
 | `NEURON_LOGICAL_NC_CONFIG=2` | — | LNC=2 (4 logical cores). The public vllm-neuron defaults to LNC=1, which does not fit this model. |
 | `MOSHI_KV_SLOTS=1536` | — | KV ring size. The internal default (3072) does not fit at B=96+. |
-| `MOSHI_MAX_SESSIONS` | = row count | admission limit; set to your real-time capacity (e.g. 84). |
+| `MOSHI_MAX_SESSIONS` | = row count | admission limit; set to your real-time capacity (e.g. 72). |
 | `MOSHI_DEFER_DEC=1` | on | deferred Mimi decode (+80 ms audio latency, +sessions). |
 | `MOSHI_DEP_FUSED_SPLIT=1` | on | split the fused depth transformer across the LNC=2 core pair (~1 ms off the LM step, bitwise-equal). |
+| `MOSHI_PIN_PERCORE=1` | on | pin each TP worker to its own physical core (required for real time on trn2.3xlarge). |
 | `NKILIB_VA_BATCH=1` | on | the vendored attention-kernel change. |
 | `B` / `BUCKETS` | 96 / 96,100,104 | batch size and the compiled batch buckets. |

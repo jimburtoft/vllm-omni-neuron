@@ -43,11 +43,25 @@ nohup setsid taskset -c $ALL python -m moshi_neuron.serving.serve_launcher serve
 for i in $(seq 1 1400); do grep -q "Application startup complete" $R/serve.log 2>/dev/null && break
   grep -qiE "initialization failed|Traceback" $R/serve.log 2>/dev/null && { sleep 10; break; }; sleep 10; done
 grep -q "Application startup complete" $R/serve.log || { echo NOSTART; grep -iE "error|traceback" $R/serve.log | head -20; exit 1; }
-echo "$TAG up"
-# pin: API on CPU 0, orchestrator process on CPU 6, its busiest (event-loop) thread alone on CPU 1
-AP=$(pgrep -f "serve_launcher serve.*--port $PORT" | while read p; do [ "$(cat /proc/$p/comm)" = python ] && echo $p; done | head -1)
-$SUDO taskset -a -p -c 0 $AP >/dev/null 2>&1
-for p in $(pgrep -f "VLLM::|resource_tracker"); do $SUDO taskset -a -p -c $REST $p >/dev/null 2>&1; done
+ echo "$TAG up"
+ # pin: API on CPU 0, orchestrator process on CPU 6, its busiest (event-loop) thread alone on CPU 1
+ AP=$(pgrep -f "serve_launcher serve.*--port $PORT" | while read p; do [ "$(cat /proc/$p/comm)" = python ] && echo $p; done | head -1)
+ $SUDO taskset -a -p -c 0 $AP >/dev/null 2>&1
+ # MOSHI_PIN_PERCORE=1 (default): give each of the 4 TP workers its own physical core (vCPU n and its SMT sibling n+6)
+ # instead of a shared 8-vCPU set. On trn2.3xlarge (6 cores / 12 vCPUs) the 4 workers otherwise contend for the same
+ # cores and the per-frame host cycle stalls; dedicating one core per worker removes the contention and is what makes
+ # the ceiling real-time (measured: p50 ~65 ms pinned vs ~1200 ms shared at the same session count).
+ if [ "${MOSHI_PIN_PERCORE:-1}" = 1 ]; then
+   # workers -> cores 2,3,4,5 (+siblings 8,9,10,11); the stage engine core shares core 5; API=0/6, orchestrator=1/7
+   WK_CORES="2,8 3,9 4,10 5,11"; i=0
+   for p in $(pgrep -x -f "VLLM::Worker_TP" 2>/dev/null || pgrep -f "VLLM::Worker_TP"); do
+     set -- $WK_CORES; eval c=\${$((i % 4 + 1))}
+     $SUDO taskset -a -p -c $c $p >/dev/null 2>&1; i=$((i + 1))
+   done
+   for p in $(pgrep -f "VLLM::StageEngi|resource_tracker"); do $SUDO taskset -a -p -c 5,11 $p >/dev/null 2>&1; done
+ else
+   for p in $(pgrep -f "VLLM::|resource_tracker"); do $SUDO taskset -a -p -c $REST $p >/dev/null 2>&1; done
+ fi
 for p in $(pgrep -P $AP); do
   if ! grep -q "VLLM::" /proc/$p/comm 2>/dev/null && tr '\0' ' ' < /proc/$p/cmdline | grep -q spawn; then
     for t in $(ls /proc/$p/task); do $SUDO taskset -p -c 6 $t >/dev/null 2>&1; done
